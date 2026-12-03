@@ -3,8 +3,10 @@ using ErrandRuns.Domain.Errands;
 namespace ErrandRuns.Domain.Runners;
 
 public enum RunnerStatus { Applicant, PendingVerification, Verified, Available, Unavailable, Busy, Suspended, Rejected, Deactivated }
+public enum RunnerSpecialty { GroceryShopping, DoorToDoorDelivery, MarketRuns, CustomErrands, MultiStopErrands }
 public sealed class RunnerProfile
 {
+    private readonly List<RunnerSpecialization> _specializations=[];
     private RunnerProfile() { }
     public RunnerProfile(Guid userId) { UserId = userId; Status = RunnerStatus.Applicant; }
     public Guid UserId { get; private set; }
@@ -14,6 +16,14 @@ public sealed class RunnerProfile
     public decimal? CurrentLatitude { get; private set; }
     public decimal? CurrentLongitude { get; private set; }
     public DateTimeOffset? LocationUpdatedAt { get; private set; }
+    public IReadOnlyList<RunnerSpecialization> Specializations=>_specializations.OrderBy(x=>x.Specialty).ToList();
+    public void SetSpecialties(IEnumerable<RunnerSpecialty> specialties)
+    {
+        var values=specialties.Distinct().ToArray();
+        if(values.Length is <1 or >5)throw new DomainException("Select between one and five runner specialties.");
+        _specializations.RemoveAll(x=>!values.Contains(x.Specialty));
+        foreach(var value in values.Where(x=>_specializations.All(y=>y.Specialty!=x)))_specializations.Add(new RunnerSpecialization(UserId,value));
+    }
     public void SubmitVerification() { if (Status != RunnerStatus.Applicant) throw new DomainException("Invalid runner state."); Status = RunnerStatus.PendingVerification; }
     public void Approve() { if (Status != RunnerStatus.PendingVerification) throw new DomainException("Invalid runner state."); Status = RunnerStatus.Verified; }
     public void Reject() { if (Status != RunnerStatus.PendingVerification) throw new DomainException("Invalid runner state."); Status = RunnerStatus.Rejected; }
@@ -40,6 +50,13 @@ public sealed class RunnerProfile
         Status = RunnerStatus.Available;
     }
     public void UpdateRating(decimal rating) => Rating = Math.Round(Math.Clamp(rating,0m,5m),2);
+}
+
+public sealed class RunnerSpecialization
+{
+    private RunnerSpecialization(){}
+    public RunnerSpecialization(Guid runnerId,RunnerSpecialty specialty){RunnerId=runnerId;Specialty=specialty;}
+    public Guid RunnerId{get;private set;} public RunnerSpecialty Specialty{get;private set;}
 }
 
 public sealed class RunnerDeclinedOffer

@@ -74,7 +74,7 @@ public interface IPaymentRepository
     Task Add(Payment payment, CancellationToken ct);
     Task Save(CancellationToken ct);
 }
-public interface IPricingService { Money Estimate(int stopCount, decimal membershipDiscountPercent); }
+public interface IPricingService { Money Estimate(int stopCount, decimal membershipDiscountPercent); PricingQuote Quote(PricingRequest request); }
 public interface IRunnerMatchingService { Task<Guid?> FindRunner(Errand errand, CancellationToken ct); }
 public interface IPaymentGateway
 {
@@ -213,13 +213,19 @@ public sealed record CreateErrand(
     string Currency = "NGN",
     string? PreferredProvider = null,
     string? SpecialInstructions = null,
-    IReadOnlyList<CreateErrandItem>? Items = null);
+    IReadOnlyList<CreateErrandItem>? Items = null,
+    decimal PackageWeightKg=0,
+    PackageKind PackageKind=PackageKind.None);
+public sealed record PricingPoint(decimal Latitude,decimal Longitude);
+public sealed record PricingRequest(ErrandCategory Category,IReadOnlyList<PricingPoint> Route,decimal PackageWeightKg,PackageKind PackageKind,DateTimeOffset ServiceTime,decimal MembershipDiscountPercent=0,decimal SurgeMultiplier=1);
+public sealed record PricingBreakdown(decimal BaseFee,decimal DistanceKm,decimal DistanceFee,decimal StopFee,decimal WeightFee,decimal HandlingFee,decimal CategoryMultiplier,decimal TrafficMultiplier,decimal SurgeMultiplier,decimal Discount,decimal Total,string Currency);
+public sealed record PricingQuote(Money Fee,PricingBreakdown Breakdown);
 public sealed record MoneyDetails(decimal Amount, string Currency);
 public sealed record ErrandSummary(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status, int StopCount, Guid? RunnerId, MoneyDetails TotalEstimate, DateTimeOffset CreatedAt);
 public sealed record ErrandStopDetails(Guid Id, int Sequence, StopType Type, string Address, decimal Latitude, decimal Longitude, string? Instructions, StopStatus Status, DateTimeOffset? CompletedAt);
 public sealed record ErrandItemDetails(Guid Id, string Name, int Quantity, string Unit, decimal? EstimatedUnitPrice);
-public sealed record ErrandDetails(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status, DateTimeOffset? ScheduledFor, DateTimeOffset CreatedAt, Guid? RunnerId, string? PreferredProvider, string? SpecialInstructions, MoneyDetails MerchandiseEstimate, MoneyDetails ServiceFee, MoneyDetails TotalEstimate, IReadOnlyList<ErrandStopDetails> Stops, IReadOnlyList<ErrandItemDetails> Items);
-public sealed record ErrandEstimate(Guid ErrandId, MoneyDetails Merchandise, MoneyDetails ServiceFee, MoneyDetails Total);
+public sealed record ErrandDetails(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status, DateTimeOffset? ScheduledFor, DateTimeOffset CreatedAt, Guid? RunnerId, string? PreferredProvider, string? SpecialInstructions, MoneyDetails MerchandiseEstimate, MoneyDetails ServiceFee, MoneyDetails TotalEstimate, IReadOnlyList<ErrandStopDetails> Stops, IReadOnlyList<ErrandItemDetails> Items,decimal PackageWeightKg,PackageKind PackageKind);
+public sealed record ErrandEstimate(Guid ErrandId, MoneyDetails Merchandise, MoneyDetails ServiceFee, MoneyDetails Total,PricingBreakdown Breakdown);
 public sealed record ErrandTracking(Guid ErrandId, ErrandStatus Status, int CompletedStops, int TotalStops, ErrandStopDetails? CurrentStop, Guid? RunnerId);
 public sealed record ConfirmErrandCompletion(string Code);
 public sealed record CompletionCodeChallenge(string Code, string Hash);
@@ -227,7 +233,10 @@ public sealed record PagedErrands(IReadOnlyList<ErrandSummary> Items, int PageNu
 public sealed record ErrandCategoryDetails(ErrandCategory Value, string Name, string Description, bool SupportsItems, bool SupportsPreferredProvider, bool SupportsPrescription);
 public sealed record SetRunnerAvailability(bool Available);
 public sealed record UpdateRunnerLocation(decimal Latitude, decimal Longitude);
-public sealed record RunnerDashboard(RunnerStatus Status, bool IsAvailable, decimal Rating, int CompletedErrands, MoneyDetails AvailableBalance, int ActiveJobs);
+public sealed record RunnerDashboard(RunnerStatus Status, bool IsAvailable, decimal Rating, int CompletedErrands, MoneyDetails AvailableBalance, int ActiveJobs,IReadOnlyList<RunnerSpecialty> Specialties);
+public sealed record SetRunnerSpecialties(IReadOnlyList<RunnerSpecialty> Specialties);
+public sealed record RunnerSpecialtyDetails(RunnerSpecialty Value,string Name,string Description);
+public sealed record RunnerSpecialties(IReadOnlyList<RunnerSpecialty> Selected,IReadOnlyList<RunnerSpecialtyDetails> Available);
 public sealed record NearbyRunnerCandidate(Guid RunnerId, string DisplayName, decimal Latitude,
     decimal Longitude, decimal Rating, int CompletedErrands, DateTimeOffset LocationUpdatedAt,
     bool HasProfilePicture);
@@ -261,10 +270,48 @@ public sealed class PricingService : IPricingService
 {
     private const decimal BaseFee = 2500m, AdditionalStopFee = 750m;
     public Money Estimate(int stopCount, decimal discount) { if (stopCount < 1) throw new DomainException("At least one stop is required."); var subtotal = BaseFee + Math.Max(0, stopCount - 2) * AdditionalStopFee; return new(subtotal * (1 - Math.Clamp(discount, 0, 100) / 100)); }
+    public PricingQuote Quote(PricingRequest request)
+    {
+        if(request.Route is null||request.Route.Count<1)throw new DomainException("At least one stop is required.");
+        if(request.PackageWeightKg is <0 or >100)throw new DomainException("Package weight must be between 0 and 100 kg.");
+        var distance=Enumerable.Range(1,request.Route.Count-1).Sum(i=>Distance(request.Route[i-1],request.Route[i]));
+        var distanceFee=Math.Max(0,distance-2m)*180m;
+        var stopFee=Math.Max(0,request.Route.Count-2)*AdditionalStopFee;
+        var weightFee=Math.Max(0,request.PackageWeightKg-5m)*100m;
+        var handlingFee=request.PackageKind switch{PackageKind.Document or PackageKind.None=>0m,PackageKind.SmallParcel=>150m,PackageKind.MediumParcel=>350m,PackageKind.LargeParcel=>750m,PackageKind.Fragile=>600m,PackageKind.Perishable=>450m,_=>0m};
+        var categoryMultiplier=request.Category switch{ErrandCategory.Grocery=>1.05m,ErrandCategory.Pharmacy=>1.08m,ErrandCategory.Laundry=>1.05m,ErrandCategory.Custom or ErrandCategory.Other=>1.12m,_=>1m};
+        var hour=LagosTime(request.ServiceTime).Hour;
+        var trafficMultiplier=hour is >=7 and <10 or >=16 and <20?1.15m:hour is >=22 or <5?1.25m:1m;
+        var surge=Math.Clamp(request.SurgeMultiplier,1m,1.75m);
+        var beforeDiscount=(BaseFee+distanceFee+stopFee+weightFee+handlingFee)*categoryMultiplier*trafficMultiplier*surge;
+        var discount=beforeDiscount*Math.Clamp(request.MembershipDiscountPercent,0,30)/100m;
+        var total=Math.Max(BaseFee,beforeDiscount-discount);total=Math.Ceiling(total/50m)*50m;
+        var breakdown=new PricingBreakdown(BaseFee,Math.Round(distance,2),Math.Round(distanceFee,2),stopFee,weightFee,handlingFee,categoryMultiplier,trafficMultiplier,surge,Math.Round(discount,2),total,"NGN");
+        return new(new Money(total,"NGN"),breakdown);
+    }
+    private static decimal Distance(PricingPoint a,PricingPoint b){const double radius=6371.0088;var lat1=(double)a.Latitude*Math.PI/180;var lat2=(double)b.Latitude*Math.PI/180;var dLat=lat2-lat1;var dLon=(double)(b.Longitude-a.Longitude)*Math.PI/180;var h=Math.Pow(Math.Sin(dLat/2),2)+Math.Cos(lat1)*Math.Cos(lat2)*Math.Pow(Math.Sin(dLon/2),2);return (decimal)(2*radius*Math.Asin(Math.Sqrt(h)));}
+    private static DateTimeOffset LagosTime(DateTimeOffset value){try{return TimeZoneInfo.ConvertTime(value,TimeZoneInfo.FindSystemTimeZoneById("W. Central Africa Standard Time"));}catch(TimeZoneNotFoundException){return value.ToOffset(TimeSpan.FromHours(1));}}
 }
 public sealed class RunnerMatchingService(IRunnerRepository runners) : IRunnerMatchingService
 {
-    public async Task<Guid?> FindRunner(Errand errand, CancellationToken ct) => (await runners.Available(ct)).OrderByDescending(x => x.Rating).ThenByDescending(x => x.CompletedErrands).Select(x => (Guid?)x.UserId).FirstOrDefault();
+    public async Task<Guid?> FindRunner(Errand errand, CancellationToken ct)
+    {
+        var specialty=RunnerSpecialtyCatalog.RequiredFor(errand);
+        return (await runners.Available(ct)).OrderByDescending(x=>x.Specializations.Any(y=>y.Specialty==specialty)).ThenByDescending(x => x.Rating).ThenByDescending(x => x.CompletedErrands).Select(x => (Guid?)x.UserId).FirstOrDefault();
+    }
+}
+
+public static class RunnerSpecialtyCatalog
+{
+    public static readonly IReadOnlyList<RunnerSpecialtyDetails> All=
+    [
+        new(RunnerSpecialty.GroceryShopping,"Grocery shopping","Shop for groceries and household essentials."),
+        new(RunnerSpecialty.DoorToDoorDelivery,"Door-to-door delivery","Pickup and deliver parcels directly between locations."),
+        new(RunnerSpecialty.MarketRuns,"Market runs","Purchase items from open markets and local vendors."),
+        new(RunnerSpecialty.CustomErrands,"Custom errands","Handle customer-defined tasks that do not fit a standard category."),
+        new(RunnerSpecialty.MultiStopErrands,"Multi-stop errands","Complete routes containing several ordered pickup, shopping, task, or delivery stops.")
+    ];
+    public static RunnerSpecialty RequiredFor(Errand errand)=>errand.Stops.Count>2?RunnerSpecialty.MultiStopErrands:errand.Category switch{ErrandCategory.Grocery=>RunnerSpecialty.GroceryShopping,ErrandCategory.Custom or ErrandCategory.Other=>RunnerSpecialty.CustomErrands,_=>RunnerSpecialty.DoorToDoorDelivery};
 }
 public sealed class RunnerCompensationPolicy(decimal runnerPercent, decimal payoutFee = 50m)
 {
@@ -280,11 +327,12 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
         if (command.Stops is null) throw new DomainException("Stops are required.");
         if (command.ScheduledFor < clock.UtcNow) throw new DomainException("Scheduled time cannot be in the past.");
         var merchandise = new Money(command.MerchandiseEstimate, command.Currency);
-        var errand = new Errand(Guid.NewGuid(), current.UserId, command.Title, command.Category, command.ScheduledFor, command.PreferredProvider, command.SpecialInstructions);
+        var errand = new Errand(Guid.NewGuid(), current.UserId, command.Title, command.Category, command.ScheduledFor, command.PreferredProvider, command.SpecialInstructions,command.PackageWeightKg,command.PackageKind);
         foreach (var s in command.Stops.OrderBy(x => x.Sequence)) errand.AddStop(new(Guid.NewGuid(), s.Sequence, s.Type, s.Address, new(s.Latitude, s.Longitude), s.Instructions));
         foreach (var item in command.Items ?? []) errand.AddItem(new(Guid.NewGuid(), item.Name, item.Quantity, item.Unit, item.EstimatedUnitPrice));
         errand.RequestEstimate();
-        errand.SetEstimate(pricing.Estimate(errand.Stops.Count, 0), merchandise);
+        var quote=pricing.Quote(new(command.Category,command.Stops.OrderBy(x=>x.Sequence).Select(x=>new PricingPoint(x.Latitude,x.Longitude)).ToList(),command.PackageWeightKg,command.PackageKind,command.ScheduledFor??clock.UtcNow));
+        errand.SetEstimate(quote.Fee, merchandise);
         await errands.Add(errand, ct);
         await errands.Save(ct);
         await notifications.Publish(current.UserId, NotificationType.ErrandUpdate,
@@ -319,7 +367,8 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
     public async Task<ErrandEstimate> GetEstimate(Guid id, CancellationToken ct)
     {
         var e = await Owned(id, false, ct);
-        return new(e.Id, Money(e.MerchandiseEstimate, e.Currency), Money(e.ServiceFee, e.Currency), Money(e.TotalEstimate, e.Currency));
+        var quote=pricing.Quote(new(e.Category,e.Stops.Select(x=>new PricingPoint(x.Location.Latitude,x.Location.Longitude)).ToList(),e.PackageWeightKg,e.PackageKind,e.ScheduledFor??e.CreatedAt));
+        return new(e.Id, Money(e.MerchandiseEstimate, e.Currency), Money(e.ServiceFee, e.Currency), Money(e.TotalEstimate, e.Currency),quote.Breakdown with { Total=e.ServiceFee });
     }
     public async Task<ErrandSummary> Cancel(Guid id, CancellationToken ct)
     {
@@ -417,7 +466,7 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
     private static MoneyDetails Money(decimal amount, string currency) => new(amount, currency);
     private static ErrandSummary Map(Errand e) => new(e.Id, e.Title, e.Category, e.Status, e.Stops.Count, e.RunnerId, Money(e.TotalEstimate, e.Currency), e.CreatedAt);
     private static ErrandStopDetails MapStop(ErrandStop s) => new(s.Id, s.Sequence, s.Type, s.Address, s.Location.Latitude, s.Location.Longitude, s.Instructions, s.Status, s.CompletedAt);
-    private static ErrandDetails MapDetails(Errand e) => new(e.Id, e.Title, e.Category, e.Status, e.ScheduledFor, e.CreatedAt, e.RunnerId, e.PreferredProvider, e.SpecialInstructions, Money(e.MerchandiseEstimate, e.Currency), Money(e.ServiceFee, e.Currency), Money(e.TotalEstimate, e.Currency), e.Stops.Select(MapStop).ToList(), e.Items.Select(i => new ErrandItemDetails(i.Id, i.Name, i.Quantity, i.Unit, i.EstimatedUnitPrice)).ToList());
+    private static ErrandDetails MapDetails(Errand e) => new(e.Id, e.Title, e.Category, e.Status, e.ScheduledFor, e.CreatedAt, e.RunnerId, e.PreferredProvider, e.SpecialInstructions, Money(e.MerchandiseEstimate, e.Currency), Money(e.ServiceFee, e.Currency), Money(e.TotalEstimate, e.Currency), e.Stops.Select(MapStop).ToList(), e.Items.Select(i => new ErrandItemDetails(i.Id, i.Name, i.Quantity, i.Unit, i.EstimatedUnitPrice)).ToList(),e.PackageWeightKg,e.PackageKind);
     public static ErrandDetails ToDetails(Errand e) => MapDetails(e);
 }
 

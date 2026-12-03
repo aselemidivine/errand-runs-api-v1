@@ -63,6 +63,7 @@ public sealed class RunnerVerificationService(
     {
         var verification = await GetOrCreate(ct);
         var runner = await Runner(ct);
+        if(runner.Specializations.Count==0)throw new DomainException("Select at least one runner specialty before submitting verification.");
         verification.Submit(clock.UtcNow);
         runner.SubmitVerification();
         await verifications.Save(ct);

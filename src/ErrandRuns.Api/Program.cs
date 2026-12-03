@@ -1116,6 +1116,15 @@ runnerApi.MapGet("/dashboard", async (RunnerService service, CancellationToken c
     .WithSummary("Get runner dashboard")
     .Produces<RunnerDashboard>();
 
+runnerApi.MapGet("/specialties",async(RunnerService service,CancellationToken ct)=>Results.Ok(await service.GetSpecialties(ct)))
+    .WithSummary("Get runner onboarding specialties and current selections")
+    .Produces<RunnerSpecialties>();
+
+runnerApi.MapPut("/specialties",async(SetRunnerSpecialties request,RunnerService service,CancellationToken ct)=>Results.Ok(await service.SetSpecialties(request,ct)))
+    .WithSummary("Save one or more runner specialties")
+    .WithDescription("Supported values are GroceryShopping, DoorToDoorDelivery, MarketRuns, CustomErrands, and MultiStopErrands. At least one selection is required before verification submission.")
+    .Produces<RunnerSpecialties>().ProducesProblem(StatusCodes.Status400BadRequest);
+
 runnerApi.MapPut("/availability", async (SetRunnerAvailability request, RunnerService service, CancellationToken ct) =>
         Results.Ok(await service.SetAvailability(request.Available, ct)))
     .WithSummary("Go online or offline")

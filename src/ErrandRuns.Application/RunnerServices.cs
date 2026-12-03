@@ -18,7 +18,7 @@ public sealed class RunnerService(
         var jobs = await errands.CountForUser(current.UserId, true, true, ct);
         var balance = await finance.Balance(current.UserId, "NGN", ct);
         return new(runner.Status, runner.Status == RunnerStatus.Available, runner.Rating,
-            runner.CompletedErrands, new(balance, "NGN"), jobs);
+            runner.CompletedErrands, new(balance, "NGN"), jobs,runner.Specializations.Select(x=>x.Specialty).ToList());
     }
 
     public async Task<RunnerDashboard> SetAvailability(bool available, CancellationToken ct)
@@ -44,6 +44,11 @@ public sealed class RunnerService(
         await runners.Save(ct);
         return await Dashboard(ct);
     }
+
+    public async Task<RunnerSpecialties> GetSpecialties(CancellationToken ct)
+    {var runner=await Profile(ct);return new(runner.Specializations.Select(x=>x.Specialty).ToList(),RunnerSpecialtyCatalog.All);}
+    public async Task<RunnerSpecialties> SetSpecialties(SetRunnerSpecialties request,CancellationToken ct)
+    {var runner=await Profile(ct);runner.SetSpecialties(request.Specialties??[]);await runners.Save(ct);return await GetSpecialties(ct);}
 
     public async Task<PagedRunnerJobs> Jobs(bool? active, int page, int pageSize, CancellationToken ct)
     {

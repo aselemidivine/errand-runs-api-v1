@@ -50,6 +50,8 @@ public enum StopStatus
     Skipped
 }
 
+public enum PackageKind { None,Document,SmallParcel,MediumParcel,LargeParcel,Fragile,Perishable }
+
 public sealed record GeoPoint
 {
     public decimal Latitude { get; }
@@ -165,7 +167,9 @@ public sealed class Errand
         ErrandCategory category,
         DateTimeOffset? scheduledFor = null,
         string? preferredProvider = null,
-        string? specialInstructions = null)
+        string? specialInstructions = null,
+        decimal packageWeightKg = 0,
+        PackageKind packageKind = PackageKind.None)
     {
         Id = id;
         CustomerId = customerId;
@@ -180,6 +184,8 @@ public sealed class Errand
         ScheduledFor = scheduledFor;
         PreferredProvider = Clean(preferredProvider);
         SpecialInstructions = Clean(specialInstructions);
+        if(packageWeightKg is <0 or >100)throw new DomainException("Package weight must be between 0 and 100 kg.");
+        PackageWeightKg=packageWeightKg;PackageKind=packageKind;
         CreatedAt = DateTimeOffset.UtcNow;
     }
 
@@ -193,6 +199,8 @@ public sealed class Errand
     public DateTimeOffset CreatedAt { get; private set; }
     public string? PreferredProvider { get; private set; }
     public string? SpecialInstructions { get; private set; }
+    public decimal PackageWeightKg{get;private set;}
+    public PackageKind PackageKind{get;private set;}
     public decimal MerchandiseEstimate { get; private set; }
     public decimal ServiceFee { get; private set; }
     public string Currency { get; private set; } = "NGN";

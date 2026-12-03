@@ -19,6 +19,15 @@ public sealed class RunnerFinanceTests
     }
 
     [Fact]
+    public void Runner_onboarding_requires_and_deduplicates_specialties()
+    {
+        var runner=new RunnerProfile(Guid.NewGuid());
+        Assert.Throws<DomainException>(()=>runner.SetSpecialties([]));
+        runner.SetSpecialties([RunnerSpecialty.GroceryShopping,RunnerSpecialty.GroceryShopping,RunnerSpecialty.MultiStopErrands]);
+        Assert.Equal(2,runner.Specializations.Count);
+    }
+
+    [Fact]
     public void Compensation_uses_service_fee_not_merchandise_budget()
     {
         var errand = new Errand(Guid.NewGuid(), Guid.NewGuid(), "Grocery", ErrandCategory.Grocery);

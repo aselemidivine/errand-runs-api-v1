@@ -169,6 +169,13 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
 
+                    b.Property<int>("PackageKind")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("PackageWeightKg")
+                        .HasPrecision(8, 2)
+                        .HasColumnType("decimal(8,2)");
+
                     b.Property<string>("PreferredProvider")
                         .HasMaxLength(160)
                         .HasColumnType("nvarchar(160)");
@@ -540,6 +547,21 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.HasIndex("Status", "LocationUpdatedAt", "CurrentLatitude", "CurrentLongitude");
 
                     b.ToTable("RunnerProfiles", "runners");
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Runners.RunnerSpecialization", b =>
+                {
+                    b.Property<Guid>("RunnerId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Specialty")
+                        .HasColumnType("int");
+
+                    b.HasKey("RunnerId", "Specialty");
+
+                    b.HasIndex("Specialty");
+
+                    b.ToTable("RunnerSpecializations", "runners");
                 });
 
             modelBuilder.Entity("ErrandRuns.Domain.Runners.RunnerVerification", b =>
@@ -1219,6 +1241,15 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("ErrandRuns.Domain.Runners.RunnerSpecialization", b =>
+                {
+                    b.HasOne("ErrandRuns.Domain.Runners.RunnerProfile", null)
+                        .WithMany("Specializations")
+                        .HasForeignKey("RunnerId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("ErrandRuns.Domain.Runners.RunnerVerification", b =>
                 {
                     b.HasOne("ErrandRuns.Domain.Runners.RunnerProfile", null)
@@ -1322,6 +1353,11 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Runners.RunnerProfile", b =>
+                {
+                    b.Navigation("Specializations");
                 });
 
             modelBuilder.Entity("ErrandRuns.Domain.Users.SavedLocation", b =>
