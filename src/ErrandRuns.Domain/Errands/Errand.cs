@@ -5,6 +5,7 @@ namespace ErrandRuns.Domain.Errands;
 public enum ErrandCategory
 {
     Grocery,
+    FoodDelivery,
     Laundry,
     Pharmacy,
     DocumentCollection,
@@ -400,6 +401,19 @@ public sealed class Errand
             throw new DomainException(
                 "Only an unpaid errand can be deleted. Cancel paid or active errands instead.");
         }
+    }
+
+    public void ReplaceUnpaid(Errand replacement)
+    {
+        EnsureCanDeleteUnpaid(); replacement.EnsureCanDeleteUnpaid();
+        if (replacement.CustomerId != CustomerId || replacement.Id != Id)
+            throw new DomainException("Replacement errand does not match the original errand.");
+        Title = replacement.Title; Category = replacement.Category; ScheduledFor = replacement.ScheduledFor;
+        PreferredProvider = replacement.PreferredProvider; SpecialInstructions = replacement.SpecialInstructions;
+        PackageWeightKg = replacement.PackageWeightKg; PackageKind = replacement.PackageKind;
+        MerchandiseEstimate = replacement.MerchandiseEstimate; ServiceFee = replacement.ServiceFee;
+        Currency = replacement.Currency; _stops.Clear(); _stops.AddRange(replacement.Stops);
+        _items.Clear(); _items.AddRange(replacement.Items); Status = ErrandStatus.PendingPayment;
     }
 
     private ErrandStop NextStop(Guid id)

@@ -28,6 +28,8 @@ public sealed class IdentityAuthenticationService(
 
     public Task<AuthenticationResult> RegisterRunner(RegisterAccount request, CancellationToken ct) =>
         Register(request, "Runner", createRunnerProfile: true, ct);
+    public Task<AuthenticationResult> RegisterVendor(RegisterAccount request, CancellationToken ct) =>
+        Register(request, "Vendor", createRunnerProfile: false, ct);
 
     public async Task<AuthenticationResult> ValidateCredentials(Login request, CancellationToken ct)
     {
@@ -49,8 +51,8 @@ public sealed class IdentityAuthenticationService(
         VerifiedGoogleIdentity identity, string role, CancellationToken ct)
     {
         role = role?.Trim() ?? string.Empty;
-        if (role is not ("Customer" or "Runner"))
-            return AuthenticationResult.Failure("Role must be Customer or Runner.");
+        if (role is not ("Customer" or "Runner" or "Vendor"))
+            return AuthenticationResult.Failure("Role must be Customer, Runner, or Vendor.");
 
         var login = new UserLoginInfo("Google", identity.Subject, "Google");
         var user = await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey);
@@ -118,13 +120,11 @@ public sealed class IdentityAuthenticationService(
         if (!await users.CheckPasswordAsync(user, request.CurrentPassword))
             throw new UnauthorizedAccessException("Current password is incorrect.");
 
+        var protectedStatuses=new[]{ErrandStatus.PaymentConfirmed,ErrandStatus.SearchingForRunner,ErrandStatus.RunnerAssigned,ErrandStatus.RunnerAccepted,ErrandStatus.RunnerEnRoute,ErrandStatus.AtStop,ErrandStatus.TaskInProgress,ErrandStatus.Delivering,ErrandStatus.AwaitingConfirmation,ErrandStatus.Disputed};
         var hasOpenErrands = await db.Errands.AnyAsync(errand =>
-            (errand.CustomerId == userId || errand.RunnerId == userId) &&
-            errand.Status != ErrandStatus.Completed &&
-            errand.Status != ErrandStatus.Cancelled &&
-            errand.Status != ErrandStatus.Failed, ct);
+            (errand.CustomerId == userId || errand.RunnerId == userId) && protectedStatuses.Contains(errand.Status), ct);
         if (hasOpenErrands)
-            throw new DomainException("Complete or cancel active errands before deleting your account.");
+            throw new DomainException("A paid or in-progress errand must be completed, cancelled, or resolved before deleting your account.");
 
         var hasOpenPayout = await db.RunnerPayouts.AnyAsync(payout =>
             payout.RunnerId == userId &&

@@ -7,6 +7,7 @@ using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Reviews;
 using ErrandRuns.Domain.Security;
 using ErrandRuns.Domain.Users;
+using ErrandRuns.Domain.Vendors;
 using ErrandRuns.Infrastructure.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
@@ -15,6 +16,9 @@ namespace ErrandRuns.Infrastructure;
 
 public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> options) : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>(options)
 {
+    public DbSet<Vendor> Vendors => Set<Vendor>();
+    public DbSet<VendorProduct> VendorProducts => Set<VendorProduct>();
+    public DbSet<VendorOrder> VendorOrders => Set<VendorOrder>();
     public DbSet<Errand> Errands => Set<Errand>(); public DbSet<RunnerProfile> Runners => Set<RunnerProfile>(); public DbSet<RunnerVerification> RunnerVerifications => Set<RunnerVerification>(); public DbSet<RunnerDeclinedOffer> RunnerDeclinedOffers => Set<RunnerDeclinedOffer>(); public DbSet<Payment> Payments => Set<Payment>(); public DbSet<RunnerLedgerEntry> RunnerLedger => Set<RunnerLedgerEntry>(); public DbSet<RunnerPayoutAccount> RunnerPayoutAccounts => Set<RunnerPayoutAccount>(); public DbSet<RunnerPayout> RunnerPayouts => Set<RunnerPayout>(); public DbSet<UserNotification> Notifications => Set<UserNotification>(); public DbSet<Conversation> Conversations => Set<Conversation>(); public DbSet<VoiceCallSession> VoiceCalls => Set<VoiceCallSession>(); public DbSet<SavedLocation> SavedLocations => Set<SavedLocation>(); public DbSet<PhoneVerificationChallenge> PhoneVerificationChallenges => Set<PhoneVerificationChallenge>(); public DbSet<ErrandReview> Reviews => Set<ErrandReview>(); public DbSet<AccountSession> AccountSessions=>Set<AccountSession>(); public DbSet<LoginChallenge> LoginChallenges=>Set<LoginChallenge>();
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -47,6 +51,9 @@ public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> op
         b.Entity<ErrandReview>(e=>{e.ToTable("ErrandReviews","reviews");e.HasKey(x=>x.Id);e.Property(x=>x.Comment).HasMaxLength(1000);e.HasIndex(x=>new{x.ErrandId,x.ReviewerId}).IsUnique();e.HasIndex(x=>new{x.RevieweeId,x.CreatedAt});e.HasOne<Errand>().WithMany().HasForeignKey(x=>x.ErrandId).OnDelete(DeleteBehavior.Cascade);e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x=>x.ReviewerId).OnDelete(DeleteBehavior.NoAction);e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x=>x.RevieweeId).OnDelete(DeleteBehavior.NoAction);});
         b.Entity<AccountSession>(e=>{e.ToTable("AccountSessions","identity");e.HasKey(x=>x.Id);e.Property(x=>x.RefreshTokenHash).HasMaxLength(64);e.Property(x=>x.DeviceName).HasMaxLength(120);e.Property(x=>x.Platform).HasMaxLength(40);e.Property(x=>x.UserAgent).HasMaxLength(500);e.Property(x=>x.IpAddress).HasMaxLength(64);e.HasIndex(x=>x.RefreshTokenHash).IsUnique();e.HasIndex(x=>new{x.UserId,x.LastSeenAt});e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x=>x.UserId).OnDelete(DeleteBehavior.Cascade);});
         b.Entity<LoginChallenge>(e=>{e.ToTable("LoginChallenges","identity");e.HasKey(x=>x.Id);e.Property(x=>x.Method).HasMaxLength(20);e.Property(x=>x.CodeHash).HasMaxLength(64);e.HasIndex(x=>new{x.UserId,x.CreatedAt});e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x=>x.UserId).OnDelete(DeleteBehavior.Cascade);});
+        b.Entity<Vendor>(e=>{e.ToTable("Vendors","marketplace");e.HasKey(x=>x.Id);e.Property(x=>x.Name).HasMaxLength(160);e.Property(x=>x.Address).HasMaxLength(500);e.Property(x=>x.Latitude).HasPrecision(9,6);e.Property(x=>x.Longitude).HasPrecision(9,6);e.HasIndex(x=>x.OwnerId).IsUnique();e.HasIndex(x=>new{x.Type,x.IsActive});e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x=>x.OwnerId).OnDelete(DeleteBehavior.Restrict);});
+        b.Entity<VendorProduct>(e=>{e.ToTable("VendorProducts","marketplace");e.HasKey(x=>x.Id);e.Property(x=>x.Name).HasMaxLength(160);e.Property(x=>x.Description).HasMaxLength(2000);e.Property(x=>x.Price).HasPrecision(18,2);e.Property(x=>x.Currency).HasMaxLength(3);e.Property(x=>x.ImageUrl).HasMaxLength(2048);e.HasIndex(x=>new{x.VendorId,x.IsAvailable});e.HasOne<Vendor>().WithMany().HasForeignKey(x=>x.VendorId).OnDelete(DeleteBehavior.Cascade);});
+        b.Entity<VendorOrder>(e=>{e.ToTable("VendorOrders","marketplace");e.HasKey(x=>x.Id);e.Property(x=>x.DeliveryAddress).HasMaxLength(500);e.Property(x=>x.DeliveryLatitude).HasPrecision(9,6);e.Property(x=>x.DeliveryLongitude).HasPrecision(9,6);e.Property(x=>x.Subtotal).HasPrecision(18,2);e.Property(x=>x.DeliveryFee).HasPrecision(18,2);e.Property(x=>x.Currency).HasMaxLength(3);e.Property(x=>x.Notes).HasMaxLength(1000);e.Ignore(x=>x.Total);e.HasIndex(x=>new{x.VendorId,x.CreatedAt});e.HasIndex(x=>new{x.CustomerId,x.CreatedAt});e.HasIndex(x=>x.ErrandId).IsUnique();e.HasOne<Vendor>().WithMany().HasForeignKey(x=>x.VendorId).OnDelete(DeleteBehavior.Restrict);e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x=>x.CustomerId).OnDelete(DeleteBehavior.Restrict);e.HasOne<Errand>().WithMany().HasForeignKey(x=>x.ErrandId).OnDelete(DeleteBehavior.Restrict);e.OwnsMany(x=>x.Items,i=>{i.ToTable("VendorOrderItems","marketplace");i.WithOwner().HasForeignKey("OrderId");i.HasKey(x=>x.Id);i.Property(x=>x.ProductName).HasMaxLength(160);i.Property(x=>x.UnitPrice).HasPrecision(18,2);});});
     }
 }
 
@@ -140,7 +147,8 @@ public sealed class RunnerRepository(ErrandRunsDbContext db) : IRunnerRepository
                 value.user.DisplayName, value.runner.CurrentLatitude!.Value,
                 value.runner.CurrentLongitude!.Value, value.runner.Rating,
                 value.runner.CompletedErrands, value.runner.LocationUpdatedAt!.Value,
-                value.user.ProfilePictureData != null))
+                value.user.ProfilePictureData != null,
+                value.runner.Specializations.Select(x => x.Specialty).ToList()))
             .ToListAsync(ct);
     public async Task<IReadOnlySet<Guid>> DeclinedOfferIds(Guid runnerId, CancellationToken ct) =>
         (await db.RunnerDeclinedOffers.AsNoTracking().Where(x => x.RunnerId == runnerId)
@@ -199,6 +207,13 @@ public sealed class UserPreferenceRepository(ErrandRunsDbContext db) : IUserPref
     public void AddLocation(SavedLocation location) => db.SavedLocations.Add(location);
     public void RemoveLocation(SavedLocation location) => db.SavedLocations.Remove(location);
     public Task Save(CancellationToken ct) => db.SaveChangesAsync(ct);
+    public async Task SaveDefaultSwitch(Guid userId,Guid defaultLocationId,CancellationToken ct)
+    {
+        if(!db.Database.IsRelational()){await db.SaveChangesAsync(ct);return;}
+        await using var transaction=await db.Database.BeginTransactionAsync(ct);
+        await db.SavedLocations.Where(x=>x.UserId==userId&&x.Id!=defaultLocationId&&x.IsDefault).ExecuteUpdateAsync(setters=>setters.SetProperty(x=>x.IsDefault,false),ct);
+        await db.SaveChangesAsync(ct);await transaction.CommitAsync(ct);
+    }
 }
 public sealed class CommunicationRepository(ErrandRunsDbContext db):ICommunicationRepository
 {

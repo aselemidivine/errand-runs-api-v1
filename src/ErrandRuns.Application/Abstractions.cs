@@ -4,6 +4,7 @@ using ErrandRuns.Domain.Errands;
 using ErrandRuns.Domain.Payments;
 using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Users;
+using ErrandRuns.Domain.Vendors;
 namespace ErrandRuns.Application;
 
 public interface IErrandRepository
@@ -153,6 +154,7 @@ public interface IAuthenticationService
 {
     Task<AuthenticationResult> RegisterCustomer(RegisterAccount request, CancellationToken ct);
     Task<AuthenticationResult> RegisterRunner(RegisterAccount request, CancellationToken ct);
+    Task<AuthenticationResult> RegisterVendor(RegisterAccount request, CancellationToken ct);
     Task<AuthenticationResult> ValidateCredentials(Login request, CancellationToken ct);
     Task<AuthenticationResult> AuthenticateGoogle(VerifiedGoogleIdentity identity, string role, CancellationToken ct);
     Task<AuthenticationResult> ChangePassword(Guid userId, ChangePassword request, CancellationToken ct);
@@ -239,9 +241,10 @@ public sealed record RunnerSpecialtyDetails(RunnerSpecialty Value,string Name,st
 public sealed record RunnerSpecialties(IReadOnlyList<RunnerSpecialty> Selected,IReadOnlyList<RunnerSpecialtyDetails> Available);
 public sealed record NearbyRunnerCandidate(Guid RunnerId, string DisplayName, decimal Latitude,
     decimal Longitude, decimal Rating, int CompletedErrands, DateTimeOffset LocationUpdatedAt,
-    bool HasProfilePicture);
+    bool HasProfilePicture, IReadOnlyList<RunnerSpecialty>? Specialties = null);
 public sealed record NearbyRunnerSummary(Guid RunnerId, string DisplayName, decimal DistanceKm,
-    decimal Rating, int CompletedErrands, DateTimeOffset LocationUpdatedAt, string? ProfilePictureUrl);
+    decimal Rating, int CompletedErrands, DateTimeOffset LocationUpdatedAt, string? ProfilePictureUrl,
+    IReadOnlyList<RunnerSpecialty>? Specialties = null);
 public sealed record PagedNearbyRunners(IReadOnlyList<NearbyRunnerSummary> Items, int Page,
     int PageSize, int TotalCount, int TotalPages);
 public sealed record RunnerJobSummary(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status, int StopCount, MoneyDetails ExpectedEarnings, DateTimeOffset? ScheduledFor);
@@ -319,7 +322,7 @@ public sealed class RunnerCompensationPolicy(decimal runnerPercent, decimal payo
     public decimal PayoutFee { get; } = payoutFee >= 0 ? payoutFee : throw new ArgumentOutOfRangeException(nameof(payoutFee));
     public Money Calculate(Errand errand) => new(errand.ServiceFee * RunnerPercent / 100m, errand.Currency);
 }
-public sealed class ErrandService(IErrandRepository errands, IRunnerRepository runners, IRunnerFinanceRepository finance, IRunnerMatchingService matching, IPricingService pricing, RunnerCompensationPolicy compensation, INotificationPublisher notifications, ICurrentUser current, IClock clock, ICompletionCodeProtector? completionCodes = null)
+public sealed class ErrandService(IErrandRepository errands, IRunnerRepository runners, IRunnerFinanceRepository finance, IRunnerMatchingService matching, IPricingService pricing, RunnerCompensationPolicy compensation, INotificationPublisher notifications, ICurrentUser current, IClock clock, ICompletionCodeProtector? completionCodes = null, IPaymentRepository? payments = null, IVendorMarketplaceRepository? marketplace = null)
 {
     public async Task<ErrandSummary> Create(CreateErrand command, CancellationToken ct)
     {
@@ -364,6 +367,35 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
             total == 0 ? 0 : (int)Math.Ceiling(total / (double)pageSize));
     }
     public async Task<ErrandDetails> Get(Guid id, CancellationToken ct) => MapDetails(await Owned(id, false, ct));
+    public async Task<ErrandDetails> UpdateUnpaid(Guid id, CreateErrand command, CancellationToken ct)
+    {
+        EnsureCustomer();
+        var existing = await Owned(id, false, ct); existing.EnsureCanDeleteUnpaid();
+        if (marketplace is not null && await marketplace.HasOrderForErrand(id, ct))
+            throw new DomainException("Marketplace orders must be changed in the food cart before checkout.");
+        if (command.Stops is null || command.Stops.Count == 0) throw new DomainException("Stops are required.");
+        if (command.ScheduledFor < clock.UtcNow) throw new DomainException("Scheduled time cannot be in the past.");
+        var replacement = new Errand(existing.Id, current.UserId, command.Title, command.Category,
+            command.ScheduledFor, command.PreferredProvider, command.SpecialInstructions,
+            command.PackageWeightKg, command.PackageKind);
+        foreach (var stop in command.Stops.OrderBy(x => x.Sequence))
+            replacement.AddStop(new(Guid.NewGuid(), stop.Sequence, stop.Type, stop.Address,
+                new(stop.Latitude, stop.Longitude), stop.Instructions));
+        foreach (var item in command.Items ?? [])
+            replacement.AddItem(new(Guid.NewGuid(), item.Name, item.Quantity, item.Unit, item.EstimatedUnitPrice));
+        replacement.RequestEstimate();
+        var quote = pricing.Quote(new(command.Category,
+            command.Stops.OrderBy(x => x.Sequence).Select(x => new PricingPoint(x.Latitude, x.Longitude)).ToList(),
+            command.PackageWeightKg, command.PackageKind, command.ScheduledFor ?? clock.UtcNow));
+        replacement.SetEstimate(quote.Fee, new Money(command.MerchandiseEstimate, command.Currency));
+        existing.ReplaceUnpaid(replacement);
+        var payment = payments is null ? null : await payments.FindCurrentForErrand(id, ct);
+        if (payment?.Status is PaymentStatus.Pending or PaymentStatus.Authorized) payment.MarkFailed(clock.UtcNow);
+        await errands.Save(ct);
+        await notifications.Publish(current.UserId, NotificationType.ErrandUpdate, "Errand updated",
+            $"{existing.Title} and its estimate have been updated.", existing.Id, ct);
+        return MapDetails(existing);
+    }
     public async Task<ErrandEstimate> GetEstimate(Guid id, CancellationToken ct)
     {
         var e = await Owned(id, false, ct);

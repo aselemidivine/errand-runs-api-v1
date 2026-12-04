@@ -14,6 +14,7 @@ public interface IUserPreferenceRepository
     void AddLocation(SavedLocation location);
     void RemoveLocation(SavedLocation location);
     Task Save(CancellationToken ct);
+    Task SaveDefaultSwitch(Guid userId,Guid defaultLocationId,CancellationToken ct)=>Save(ct);
 }
 
 public sealed record SaveLocation(
@@ -80,7 +81,7 @@ public sealed class UserPreferenceService(
             request.IsFavorite, makeDefault, request.PreferredCategories ?? [], clock.UtcNow,
             request.GooglePlaceId, request.AddressComponentsJson);
         preferences.AddLocation(location);
-        await preferences.Save(ct);
+        if(makeDefault)await preferences.SaveDefaultSwitch(current.UserId,location.Id,ct);else await preferences.Save(ct);
         return ToDetails(location);
     }
 
@@ -92,7 +93,7 @@ public sealed class UserPreferenceService(
             request.Landmark, request.DeliveryInstructions, request.IsFavorite,
             request.IsDefault || location.IsDefault, request.PreferredCategories ?? [], clock.UtcNow,
             request.GooglePlaceId, request.AddressComponentsJson);
-        await preferences.Save(ct);
+        if(request.IsDefault)await preferences.SaveDefaultSwitch(current.UserId,location.Id,ct);else await preferences.Save(ct);
         return ToDetails(location);
     }
 
@@ -101,7 +102,7 @@ public sealed class UserPreferenceService(
         var location = await Owned(id, ct);
         await ClearCurrentDefault(id, ct);
         location.SetDefault(true, clock.UtcNow);
-        await preferences.Save(ct);
+        await preferences.SaveDefaultSwitch(current.UserId,location.Id,ct);
         return ToDetails(location);
     }
 

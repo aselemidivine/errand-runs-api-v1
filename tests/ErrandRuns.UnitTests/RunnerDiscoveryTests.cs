@@ -47,6 +47,30 @@ public sealed class RunnerDiscoveryTests
     }
 
     [Fact]
+    public async Task Customer_discovery_matches_any_requested_specialty()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var candidates = new[]
+        {
+            new NearbyRunnerCandidate(Guid.NewGuid(), "Market Runner", 6.451m, 3.471m,
+                4.5m, 12, now, false, [RunnerSpecialty.MarketRuns]),
+            new NearbyRunnerCandidate(Guid.NewGuid(), "Delivery Runner", 6.452m, 3.472m,
+                4.9m, 30, now, false, [RunnerSpecialty.DoorToDoorDelivery])
+        };
+        var service = new CustomerRunnerDiscoveryService(new FakeRunners(candidates),
+            new FakeCurrent(Guid.NewGuid(), "Customer"), new FixedClock(now));
+
+        var result = await service.Nearby(6.45m, 3.47m, 10m,
+            [RunnerSpecialty.MarketRuns, RunnerSpecialty.GroceryShopping,
+                RunnerSpecialty.CustomErrands], 1, 20,
+            TestContext.Current.CancellationToken);
+
+        var runner = Assert.Single(result.Items);
+        Assert.Equal("Market Runner", runner.DisplayName);
+        Assert.Contains(RunnerSpecialty.MarketRuns, runner.Specialties!);
+    }
+
+    [Fact]
     public async Task Declining_an_offer_hides_it_only_for_that_runner()
     {
         var runner = new RunnerProfile(Guid.NewGuid());

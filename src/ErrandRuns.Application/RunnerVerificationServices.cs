@@ -159,37 +159,37 @@ public sealed class RunnerOfferService(
     ICurrentUser current,
     IClock clock)
 {
-    public async Task<PagedRunnerOffers> Nearby(decimal latitude, decimal longitude,
+    public async Task<PagedRunnerOffers> Nearby(decimal? latitude, decimal? longitude,
         decimal radiusKm, ErrandCategory? category, int page, int pageSize, CancellationToken ct)
     {
-        _ = new GeoPoint(latitude, longitude);
         if (radiusKm is <= 0 or > 50) throw new ArgumentException("Radius must be between 0 and 50 kilometres.");
-        await EnsureAvailable(ct);
+        var runner=await EnsureAvailable(ct);
+        var location=ResolveLocation(runner,latitude,longitude);
+        var lat=location.Latitude;var lon=location.Longitude;
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
         var declined = await runners.DeclinedOfferIds(current.UserId, ct);
         var latitudeDelta = radiusKm / 111.32m;
         var longitudeScale = Math.Max(0.01m,
-            (decimal)Math.Cos((double)latitude * Math.PI / 180d));
+            (decimal)Math.Cos((double)lat * Math.PI / 180d));
         var longitudeDelta = radiusKm / (111.32m * longitudeScale);
-        var candidates = await errands.ListAvailableOffers(latitude - latitudeDelta,
-            latitude + latitudeDelta, longitude - longitudeDelta,
-            longitude + longitudeDelta, 500, ct);
+        var candidates = await errands.ListAvailableOffers(lat - latitudeDelta,
+            lat + latitudeDelta, lon - longitudeDelta,
+            lon + longitudeDelta, 500, ct);
         var matches = candidates.Where(e => category is null || e.Category == category)
             .Where(e => !declined.Contains(e.Id))
-            .Select(e => Map(e, Distance(latitude, longitude, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude)))
+            .Select(e => Map(e, Distance(lat, lon, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude)))
             .Where(x => x.DistanceKm <= radiusKm).OrderBy(x => x.DistanceKm).ThenBy(x => x.ScheduledFor).ToList();
         return new(matches.Skip((page - 1) * pageSize).Take(pageSize).ToList(), page,
             pageSize, matches.Count, matches.Count == 0 ? 0 : (int)Math.Ceiling(matches.Count / (double)pageSize));
     }
 
-    public async Task<RunnerOfferDetails> Get(Guid id, decimal latitude, decimal longitude, CancellationToken ct)
+    public async Task<RunnerOfferDetails> Get(Guid id, decimal? latitude, decimal? longitude, CancellationToken ct)
     {
-        _ = new GeoPoint(latitude, longitude);
-        await EnsureAvailable(ct);
+        var runner=await EnsureAvailable(ct);var location=ResolveLocation(runner,latitude,longitude);
         var e = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand offer not found.");
         EnsureOffer(e);
-        var summary = Map(e, Distance(latitude, longitude, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude));
+        var summary = Map(e, Distance(location.Latitude, location.Longitude, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude));
         return new(summary, e.PreferredProvider, e.SpecialInstructions,
             e.Stops.Select(MapStop).ToList(), e.Items.Select(i => new ErrandItemDetails(i.Id, i.Name, i.Quantity, i.Unit, i.EstimatedUnitPrice)).ToList());
     }
@@ -233,6 +233,15 @@ public sealed class RunnerOfferService(
         return runner;
     }
 
+    private GeoPoint ResolveLocation(RunnerProfile runner,decimal? latitude,decimal? longitude)
+    {
+        if(latitude.HasValue!=longitude.HasValue)throw new ArgumentException("Provide both latitude and longitude, or omit both.");
+        if(latitude.HasValue)return new GeoPoint(latitude.Value,longitude!.Value);
+        if(runner.CurrentLatitude is null||runner.CurrentLongitude is null||runner.LocationUpdatedAt is null||runner.LocationUpdatedAt<clock.UtcNow.AddMinutes(-15))
+            throw new DomainException("Current location is unavailable. Publish your location and try again.");
+        return new GeoPoint(runner.CurrentLatitude.Value,runner.CurrentLongitude.Value);
+    }
+
     private static void EnsureOffer(Errand e)
     {
         if (e.Status != ErrandStatus.PaymentConfirmed || e.RunnerId is not null || e.Stops.Count == 0)
@@ -271,6 +280,11 @@ public sealed class CustomerRunnerDiscoveryService(
 
     public async Task<PagedNearbyRunners> Nearby(decimal latitude, decimal longitude,
         decimal radiusKm, int page, int pageSize, CancellationToken ct)
+        => await Nearby(latitude, longitude, radiusKm, null, page, pageSize, ct);
+
+    public async Task<PagedNearbyRunners> Nearby(decimal latitude, decimal longitude,
+        decimal radiusKm, IReadOnlyCollection<RunnerSpecialty>? specialties,
+        int page, int pageSize, CancellationToken ct)
     {
         if (!current.IsInRole("Customer")) throw new UnauthorizedAccessException();
         _ = new GeoPoint(latitude, longitude);
@@ -286,13 +300,16 @@ public sealed class CustomerRunnerDiscoveryService(
         var candidates = await runners.SearchNearby(latitude - latitudeDelta,
             latitude + latitudeDelta, longitude - longitudeDelta, longitude + longitudeDelta,
             clock.UtcNow - LocationFreshness, 1000, ct);
+        var selectedSpecialties = specialties?.Distinct().ToHashSet() ?? [];
         var matches = candidates.Select(value => new
             {
                 Value = value,
                 Distance = RunnerOfferService.Distance(latitude, longitude,
                     value.Latitude, value.Longitude)
             })
-            .Where(value => value.Distance <= radiusKm)
+            .Where(value => value.Distance <= radiusKm &&
+                (selectedSpecialties.Count == 0 ||
+                 (value.Value.Specialties?.Any(selectedSpecialties.Contains) ?? false)))
             .OrderBy(value => value.Distance)
             .ThenByDescending(value => value.Value.Rating)
             .ThenByDescending(value => value.Value.CompletedErrands)
@@ -303,7 +320,7 @@ public sealed class CustomerRunnerDiscoveryService(
                 value.Value.Rating, value.Value.CompletedErrands,
                 value.Value.LocationUpdatedAt, value.Value.HasProfilePicture
                     ? $"/api/v1/users/{value.Value.RunnerId:D}/profile-picture"
-                    : null))
+                    : null, value.Value.Specialties ?? []))
             .ToList();
         return new(items, page, pageSize, matches.Count,
             matches.Count == 0 ? 0 : (int)Math.Ceiling(matches.Count / (double)pageSize));

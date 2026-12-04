@@ -13,6 +13,7 @@ using ErrandRuns.Domain.Communications;
 using ErrandRuns.Domain.Errands;
 using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Security;
+using ErrandRuns.Domain.Vendors;
 using ErrandRuns.Infrastructure;
 using ErrandRuns.Infrastructure.Configuration;
 using ErrandRuns.Infrastructure.Identity;
@@ -105,6 +106,7 @@ builder.Services.AddScoped<IPaymentRepository, PaymentRepository>();
 builder.Services.AddScoped<IUserPreferenceRepository, UserPreferenceRepository>();
 builder.Services.AddScoped<ICommunicationRepository, CommunicationRepository>();
 builder.Services.AddScoped<IReviewRepository, ReviewRepository>();
+builder.Services.AddScoped<IVendorMarketplaceRepository, VendorMarketplaceRepository>();
 builder.Services.AddScoped<IAuthenticationService, IdentityAuthenticationService>();
 builder.Services.AddSingleton<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
 builder.Services.AddScoped<ErrandService>();
@@ -121,6 +123,7 @@ builder.Services.AddScoped<VoiceCallService>();
 builder.Services.AddScoped<UserPreferenceService>();
 builder.Services.AddScoped<ReviewService>();
 builder.Services.AddScoped<LocationDiscoveryService>();
+builder.Services.AddScoped<VendorMarketplaceService>();
 builder.Services.AddSingleton<IRealtimeCommunications, SignalRCommunications>();
 builder.Services.AddScoped<IRunnerMatchingService, RunnerMatchingService>();
 builder.Services.AddSingleton(new RunnerCompensationPolicy(
@@ -600,6 +603,14 @@ auth.MapPost(
     .ProducesValidationProblem(StatusCodes.Status400BadRequest)
     .AllowAnonymous();
 
+auth.MapPost("/vendors/register",async(RegisterAccount request,IAuthenticationService accounts,
+    JwtTokenIssuer tokens,HttpContext context,CancellationToken ct)=>
+{
+    var result=await accounts.RegisterVendor(request,ct);
+    return result.Succeeded?Results.Created("/api/v1/vendors/me",await tokens.Issue(result.Account!,context)):Results.ValidationProblem(result.Errors);
+}).WithSummary("Register a grocery or restaurant vendor account")
+  .Produces<AuthenticationResponse>(StatusCodes.Status201Created).ProducesValidationProblem().AllowAnonymous();
+
 // Authenticate an existing customer or runner.
 auth.MapPost(
         "/login",
@@ -788,7 +799,7 @@ auth.MapDelete(
         })
     .WithSummary("Delete the signed-in account")
     .WithDescription(
-        "Requires the current password in a JSON body. Rejects deletion while errands are active, " +
+        "Requires the current password in a JSON body. Rejects deletion while an errand is paid, assigned, en route, in progress, awaiting confirmation, or disputed, " +
         "runner payouts are unsettled, or runner earnings remain. Removes login, profile, saved locations " +
         "and notifications; historical errand and payment records remain for reconciliation. Existing tokens are invalidated.")
     .Produces(StatusCodes.Status204NoContent)
@@ -1198,19 +1209,19 @@ runnerApi.MapPost("/verifications/submit", async (
     .Produces<RunnerVerificationDetails>()
     .ProducesProblem(StatusCodes.Status409Conflict);
 
-runnerApi.MapGet("/offers", async (decimal latitude, decimal longitude,
+runnerApi.MapGet("/offers", async (decimal? latitude, decimal? longitude,
         decimal? radiusKm, ErrandCategory? category, int? page, int? pageSize,
         RunnerOfferService service, CancellationToken ct) =>
         Results.Ok(await service.Nearby(latitude, longitude, radiusKm ?? 15m,
             category, page ?? 1, pageSize ?? 20, ct)))
     .WithSummary("List paid errands near an available runner")
-    .WithDescription("Returns privacy-scoped list/map cards ordered by straight-line distance. Runner must be verified and online. radiusKm defaults to 15 and is capped at 50.")
+    .WithDescription("Returns privacy-scoped list/map cards ordered by straight-line distance. Coordinates are optional when the runner published a location in the last 15 minutes. Runner must be verified and online. radiusKm defaults to 15 and is capped at 50.")
     .Produces<PagedRunnerOffers>()
     .ProducesProblem(StatusCodes.Status400BadRequest)
     .ProducesProblem(StatusCodes.Status409Conflict);
 
-runnerApi.MapGet("/offers/{id:guid}", async (Guid id, decimal latitude,
-        decimal longitude, RunnerOfferService service, CancellationToken ct) =>
+runnerApi.MapGet("/offers/{id:guid}", async (Guid id, decimal? latitude,
+        decimal? longitude, RunnerOfferService service, CancellationToken ct) =>
         Results.Ok(await service.Get(id, latitude, longitude, ct)))
     .WithSummary("Get nearby errand offer route and item details")
     .Produces<RunnerOfferDetails>()
@@ -1367,13 +1378,54 @@ var customerRunnerDiscovery = app.MapGroup("/api/v1/customers/runners")
     .WithTags("Customer runner discovery")
     .RequireAuthorization(policy => policy.RequireRole("Customer"));
 
+// Grocery and restaurant marketplace. Orders create a normal ErrandRuns errand,
+// so checkout, runner assignment, tracking, confirmation, and payouts remain one flow.
+var marketplace=app.MapGroup("/api/v1/marketplace").WithTags("Grocery and food marketplace");
+marketplace.MapGet("/vendors",async(VendorType? type,int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.Vendors(type,page??1,pageSize??20,ct)))
+    .WithSummary("Browse active grocery stores and restaurants").Produces<PagedVendors>().RequireAuthorization();
+marketplace.MapGet("/vendors/{vendorId:guid}/products",async(Guid vendorId,int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.Products(vendorId,page??1,pageSize??20,ct)))
+    .WithSummary("Browse available products or meals for a vendor").Produces<PagedVendorProducts>().RequireAuthorization();
+marketplace.MapPost("/orders",async(PlaceVendorOrder request,VendorMarketplaceService service,CancellationToken ct)=>
+{
+    var value=await service.PlaceOrder(request,ct);return Results.Created($"/api/v1/marketplace/orders/{value.Id}",value);
+}).WithSummary("Place a grocery or meal order")
+  .WithDescription("Creates an order and a PendingPayment errand. Use the returned errandId with the existing payment checkout endpoint; after payment it becomes available to nearby runners.")
+  .Produces<VendorOrderDetails>(StatusCodes.Status201Created).ProducesProblem(StatusCodes.Status400BadRequest)
+  .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(false,page??1,pageSize??20,ct)))
+    .WithSummary("List the signed-in customer's grocery and meal orders").Produces<PagedVendorOrders>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+
+var vendorDashboard=app.MapGroup("/api/v1/vendors/me").WithTags("Vendor dashboard")
+    .RequireAuthorization(policy=>policy.RequireRole("Vendor"));
+vendorDashboard.MapPost("/profile",async(CreateVendor request,VendorMarketplaceService service,CancellationToken ct)=>Results.Created("/api/v1/vendors/me",await service.CreateVendor(request,ct)))
+    .WithSummary("Create the vendor's grocery store or restaurant profile").Produces<VendorDetails>(StatusCodes.Status201Created);
+vendorDashboard.MapGet("/profile",async(VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.GetMine(ct)))
+    .WithSummary("Get the vendor profile").Produces<VendorDetails>();
+vendorDashboard.MapPut("/profile",async(UpdateVendor request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateMine(request,ct)))
+    .WithSummary("Update vendor profile, location, type, or availability").Produces<VendorDetails>();
+vendorDashboard.MapGet("/products",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyProducts(page??1,pageSize??20,ct)))
+    .WithSummary("List all products including unavailable products").Produces<PagedVendorProducts>();
+vendorDashboard.MapPost("/products",async(SaveVendorProduct request,VendorMarketplaceService service,CancellationToken ct)=>Results.Created("",await service.AddProduct(request,ct)))
+    .WithSummary("Add a grocery product or meal").Produces<VendorProductDetails>(StatusCodes.Status201Created);
+vendorDashboard.MapPut("/products/{id:guid}",async(Guid id,SaveVendorProduct request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateProduct(id,request,ct)))
+    .WithSummary("Update price, stock, details, image, or availability").Produces<VendorProductDetails>();
+vendorDashboard.MapDelete("/products/{id:guid}",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>{await service.DeleteProduct(id,ct);return Results.NoContent();})
+    .WithSummary("Delete a product").Produces(StatusCodes.Status204NoContent);
+vendorDashboard.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(true,page??1,pageSize??20,ct)))
+    .WithSummary("List orders received by the vendor").Produces<PagedVendorOrders>();
+vendorDashboard.MapPut("/orders/{id:guid}/status",async(Guid id,UpdateVendorOrderStatus request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateOrder(id,request,ct)))
+    .WithSummary("Accept, prepare, ready, complete, or cancel an order").Produces<VendorOrderDetails>();
+vendorDashboard.MapGet("/analytics",async(VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.Analytics(ct)))
+    .WithSummary("Get product, order, revenue, and top-product performance").Produces<VendorAnalytics>();
+
 customerRunnerDiscovery.MapGet("/nearby", async (decimal latitude, decimal longitude,
-        decimal? radiusKm, int? page, int? pageSize,
+        decimal? radiusKm, RunnerSpecialty[]? specialties, int? page, int? pageSize,
         CustomerRunnerDiscoveryService service, CancellationToken ct) =>
         Results.Ok(await service.Nearby(latitude, longitude, radiusKm ?? 15m,
-            page ?? 1, pageSize ?? 20, ct)))
+            specialties, page ?? 1, pageSize ?? 20, ct)))
     .WithSummary("List verified online runners near a customer")
-    .WithDescription("Uses a database bounding-box prefilter and exact Haversine distance. Only runner locations updated in the last five minutes are included; exact coordinates are not disclosed.")
+    .WithDescription("Uses a database bounding-box prefilter and exact Haversine distance. Repeat the specialties query parameter to match any selected specialty. Only runner locations updated in the last five minutes are included; exact coordinates are not disclosed.")
     .Produces<PagedNearbyRunners>()
     .ProducesProblem(StatusCodes.Status400BadRequest);
 
@@ -1469,6 +1521,17 @@ errands.MapGet(
     .Produces<ErrandDetails>()
     .ProducesProblem(StatusCodes.Status403Forbidden)
     .ProducesProblem(StatusCodes.Status404NotFound)
+    .RequireAuthorization(policy => policy.RequireRole("Customer"));
+
+errands.MapPut("/{id:guid}", async (Guid id, CreateErrand command,
+        ErrandService service, CancellationToken ct) =>
+        Results.Ok(await service.UpdateUnpaid(id, command, ct)))
+    .WithTags("Customer errands")
+    .WithSummary("Update an unpaid errand")
+    .WithDescription("Replaces the route, items, schedule and details, recalculates the service fee, and invalidates an older pending checkout. Only Draft, PendingEstimate, or PendingPayment errands can be updated. Marketplace food orders must be changed in the cart before placing the order.")
+    .Produces<ErrandDetails>()
+    .ProducesProblem(StatusCodes.Status400BadRequest)
+    .ProducesProblem(StatusCodes.Status409Conflict)
     .RequireAuthorization(policy => policy.RequireRole("Customer"));
 
 errands.MapGet(
