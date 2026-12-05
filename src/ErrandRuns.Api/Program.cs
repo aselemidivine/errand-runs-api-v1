@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 
 using ErrandRuns.Application;
@@ -225,6 +226,8 @@ builder.Services
 // Enable authorization policies and common API infrastructure.
 builder.Services.AddAuthorization();
 builder.Services.AddProblemDetails();
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.AddSignalR();
 builder.Services.Configure<FormOptions>(options =>
     options.MultipartBodyLengthLimit = VerificationDocumentValidator.MaximumFileBytes + 64 * 1024);
@@ -372,17 +375,8 @@ app.UseExceptionHandler(
                         .Get<IExceptionHandlerFeature>()
                         ?.Error;
 
-                var status = error switch
-                {
-                    BadHttpRequestException => 400,
-                    ArgumentException => 400,
-                    DomainException => 409,
-                    ConcurrencyConflictException => 409,
-                    KeyNotFoundException => 404,
-                    UnauthorizedAccessException => 403,
-                    ExternalServiceException external => external.StatusCode,
-                    _ => 500
-                };
+                var problem = ApiErrorMapper.Map(error);
+                var status = problem.Status;
 
                 if (status == 500)
                     Log.Error(error, "Unhandled API exception. TraceId: {TraceId}", context.TraceIdentifier);
@@ -392,14 +386,14 @@ app.UseExceptionHandler(
                 await Results
                     .Problem(
                         statusCode: status,
-                        title: status == 500
-                            ? "Unexpected server error"
-                            : "Request could not be completed",
+                        title: problem.Title,
                         detail: status == 500
                             ? (app.Environment.IsDevelopment() ? error?.Message : null)
-                            : error?.Message,
+                            : problem.Detail,
                         extensions: new Dictionary<string, object?>
                         {
+                            ["code"] = problem.Code,
+                            ["errors"] = problem.Errors,
                             ["traceId"] = context.TraceIdentifier
                         })
                     .ExecuteAsync(context);
@@ -1385,6 +1379,10 @@ marketplace.MapGet("/vendors",async(VendorType? type,int? page,int? pageSize,Ven
     .WithSummary("Browse active grocery stores and restaurants").Produces<PagedVendors>().RequireAuthorization();
 marketplace.MapGet("/vendors/{vendorId:guid}/products",async(Guid vendorId,int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.Products(vendorId,page??1,pageSize??20,ct)))
     .WithSummary("Browse available products or meals for a vendor").Produces<PagedVendorProducts>().RequireAuthorization();
+marketplace.MapGet("/products/{productId:guid}/image",async(Guid productId,VendorMarketplaceService service,CancellationToken ct)=>
+{
+    var image=await service.ProductImage(productId,ct);return Results.File(image.Data,image.ContentType,enableRangeProcessing:true);
+}).WithSummary("Get a product image").Produces(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound).AllowAnonymous();
 marketplace.MapPost("/orders",async(PlaceVendorOrder request,VendorMarketplaceService service,CancellationToken ct)=>
 {
     var value=await service.PlaceOrder(request,ct);return Results.Created($"/api/v1/marketplace/orders/{value.Id}",value);
@@ -1410,6 +1408,15 @@ vendorDashboard.MapPost("/products",async(SaveVendorProduct request,VendorMarket
     .WithSummary("Add a grocery product or meal").Produces<VendorProductDetails>(StatusCodes.Status201Created);
 vendorDashboard.MapPut("/products/{id:guid}",async(Guid id,SaveVendorProduct request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateProduct(id,request,ct)))
     .WithSummary("Update price, stock, details, image, or availability").Produces<VendorProductDetails>();
+vendorDashboard.MapPut("/products/{id:guid}/image",async(Guid id,HttpRequest request,VendorMarketplaceService service,CancellationToken ct)=>
+{
+    if(!request.HasFormContentType)throw new BadHttpRequestException("Product image upload requires multipart/form-data.");
+    var form=await request.ReadFormAsync(ct);var file=form.Files.GetFile("image")??throw new ArgumentException("An image file is required.");
+    var upload=await ProfilePictureValidator.Read(file,ct);return Results.Ok(await service.UploadProductImage(id,upload.Data,upload.ContentType,ct));
+}).WithSummary("Upload or replace a product image").WithDescription("Accepts multipart/form-data field image containing a signature-validated JPEG, PNG, or WebP file up to 5 MB.")
+  .Produces<VendorProductDetails>().ProducesProblem(StatusCodes.Status400BadRequest);
+vendorDashboard.MapDelete("/products/{id:guid}/image",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>{await service.RemoveProductImage(id,ct);return Results.NoContent();})
+    .WithSummary("Remove a product image").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapDelete("/products/{id:guid}",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>{await service.DeleteProduct(id,ct);return Results.NoContent();})
     .WithSummary("Delete a product").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(true,page??1,pageSize??20,ct)))
