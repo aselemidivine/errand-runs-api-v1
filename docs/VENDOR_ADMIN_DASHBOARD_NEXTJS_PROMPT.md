@@ -92,6 +92,29 @@ PUT /api/v1/vendors/me/profile
 
 The update payload also contains `isActive`. Present it as “Accepting orders.” Warn before switching it off because inactive stores disappear from customer discovery.
 
+### Branding and password security
+
+Upload vendor branding as `multipart/form-data` using the field name `image` (JPEG, PNG, or WebP; maximum 5 MB):
+
+```http
+PUT    /api/v1/vendors/me/profile/logo
+DELETE /api/v1/vendors/me/profile/logo
+PUT    /api/v1/vendors/me/profile/banner
+DELETE /api/v1/vendors/me/profile/banner
+```
+
+The updated profile returns `logoUrl` and `bannerUrl`. Customer clients render the same files without authentication through `GET /api/v1/marketplace/vendors/{vendorId}/logo` and `GET /api/v1/marketplace/vendors/{vendorId}/banner`. Use a square logo preview and a wide banner preview. Upload binary multipart data, never base64 JSON.
+
+Change the signed-in vendor's password from Security settings:
+
+```http
+POST /api/v1/auth/change-password
+
+{ "currentPassword": "OldPassword123", "newPassword": "NewPassword456" }
+```
+
+Success is `204 No Content` and other sessions are revoked. Never log password fields; clear them after submission.
+
 ## Dashboard overview
 
 Load server-calculated metrics:
@@ -128,7 +151,11 @@ Content-Type: application/json
   "price": 6500,
   "imageUrl": null,
   "stockQuantity": 25,
-  "isAvailable": true
+  "isAvailable": true,
+  "department": "Meals",
+  "packageDescription": "One serving",
+  "etaMinMinutes": 15,
+  "etaMaxMinutes": 35
 }
 ```
 
@@ -139,6 +166,9 @@ Business validation:
 - Price must be greater than zero and is denominated in NGN.
 - Stock cannot be negative.
 - `isAvailable` can be true only when stock is greater than zero; the server automatically makes zero-stock products unavailable.
+- `department` is required. Load supported values from `GET /api/v1/marketplace/departments`.
+- `packageDescription` is optional, at most 100 characters, and describes values such as `500g`, `1L`, or `Pack of 4`.
+- ETA values are whole minutes from 5 through 240; the maximum cannot be less than the minimum.
 - Do not let the vendor type commas or currency symbols into the numeric API value.
 
 ### Upload the product image
@@ -188,9 +218,22 @@ Enforce the backend state machine in the UI:
 ```text
 Placed → Accepted → Preparing → ReadyForPickup → Completed
 Placed/Accepted → Cancelled
+
 ```
 
 Show only the valid next actions. Use confirmation for Cancelled and Completed. Refresh the order after mutation and show a conflict message if another operator changed it first. The delivery itself is linked through `errandId`; do not create a second delivery from the dashboard.
+
+### Delivery tracking
+
+Use `GET /api/v1/vendors/me/orders/{orderId}/tracking` to combine the vendor order state with the linked errand, runner, route stops, current stop, and timestamps. Poll only while the tracking screen is visible (for example every 15â€“30 seconds), stop for terminal `Completed`/`Cancelled` orders, and show "delivery not assigned yet" when `errandId` is null. Customers use `GET /api/v1/marketplace/orders/{orderId}/tracking`.
+
+## Top-ranked products
+
+```http
+GET /api/v1/marketplace/products/top-ranked?type=Grocery&department=Fruits%20%26%20Veggies&limit=10
+```
+
+The optional filters are `type` and `department`; `limit` is server-bounded. Ranking uses completed orders from the last 30 days: 45% unit sales, 30% completed-order count, 20% gross revenue, and 5% catalog recency. Sales inputs use logarithmic scaling so one high-volume item cannot permanently dominate. The response contains `rank`, `rankingScore`, `unitsSold`, `completedOrders`, and `revenue`, plus customer-ready store, item, price, ETA, location, image, department, and package fields. Display the returned rank; do not recalculate it on the client.
 
 ## Customer-facing verification
 

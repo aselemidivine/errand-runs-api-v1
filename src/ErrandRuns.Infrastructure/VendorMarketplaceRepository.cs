@@ -12,6 +12,18 @@ public sealed class VendorMarketplaceRepository(ErrandRunsDbContext db) : IVendo
     public Task<VendorProduct?> FindProduct(Guid id, CancellationToken ct) => db.VendorProducts.SingleOrDefaultAsync(x => x.Id == id, ct);
     public async Task<IReadOnlyList<VendorProduct>> ListProducts(Guid vendorId, bool publicOnly, int skip, int take, CancellationToken ct) => await db.VendorProducts.AsNoTracking().Where(x => x.VendorId == vendorId && (!publicOnly || x.IsAvailable)).OrderBy(x => x.Name).Skip(skip).Take(take).ToListAsync(ct);
     public Task<int> CountProducts(Guid vendorId, bool publicOnly, CancellationToken ct) => db.VendorProducts.CountAsync(x => x.VendorId == vendorId && (!publicOnly || x.IsAvailable), ct);
+    public async Task<IReadOnlyList<TopRankedProduct>> TopRanked(VendorType? type,string? department,int limit,DateTimeOffset since,CancellationToken ct)
+    {
+        var query=db.VendorProducts.AsNoTracking().Join(db.Vendors.AsNoTracking(),p=>p.VendorId,v=>v.Id,(p,v)=>new{Product=p,Vendor=v}).Where(x=>x.Vendor.IsActive&&x.Product.IsAvailable);
+        if(type is not null)query=query.Where(x=>x.Vendor.Type==type);
+        if(department is not null)query=query.Where(x=>x.Product.Department==department);
+        var products=await query.Select(x=>new{x.Product.Id,x.Product.Name,x.Product.Price,x.Product.Currency,x.Product.Department,x.Product.PackageDescription,x.Product.EtaMinMinutes,x.Product.EtaMaxMinutes,x.Product.UpdatedAt,HasImage=x.Product.ImageData!=null,VendorId=x.Product.VendorId,Store=x.Vendor.Name,Location=x.Vendor.Address}).Take(500).ToListAsync(ct);
+        var orders=await db.VendorOrders.AsNoTracking().Include(x=>x.Items).Where(x=>x.Status==VendorOrderStatus.Completed&&x.CreatedAt>=since).ToListAsync(ct);
+        var sales=orders.SelectMany(o=>o.Items.Select(i=>new{o.Id,i.ProductId,i.Quantity,i.UnitPrice})).GroupBy(x=>x.ProductId).ToDictionary(g=>g.Key,g=>new{Units=g.Sum(x=>x.Quantity),Orders=g.Select(x=>x.Id).Distinct().Count(),Revenue=g.Sum(x=>x.Quantity*x.UnitPrice)});
+        var now=DateTimeOffset.UtcNow;
+        var ranked=products.Select(p=>{sales.TryGetValue(p.Id,out var sale);var units=sale?.Units??0;var completed=sale?.Orders??0;var revenue=sale?.Revenue??0;var recency=Math.Clamp(1m-(decimal)(now-p.UpdatedAt).TotalDays/30m,0m,1m);var score=45m*(decimal)Math.Log10(1+units)+30m*(decimal)Math.Log10(1+completed)+20m*(decimal)Math.Log10(1+(double)(revenue/1000m))+5m*recency;return new{p,units,completed,revenue,score};}).OrderByDescending(x=>x.score).ThenByDescending(x=>x.units).ThenByDescending(x=>x.p.UpdatedAt).Take(limit).ToList();
+        return ranked.Select((x,index)=>new TopRankedProduct(index+1,x.p.Id,x.p.VendorId,x.p.Store,x.p.Name,x.p.Price,x.p.Currency,$"{x.p.EtaMinMinutes}–{x.p.EtaMaxMinutes} min",x.p.Location,x.p.HasImage?$"/api/v1/marketplace/products/{x.p.Id}/image":null,x.p.Department,x.p.PackageDescription,decimal.Round(x.score,2),x.units,x.completed,x.revenue)).ToList();
+    }
     public Task<VendorOrder?> FindOrder(Guid id, CancellationToken ct) => db.VendorOrders.Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == id, ct);
     public Task<bool> HasOrderForErrand(Guid errandId,CancellationToken ct)=>db.VendorOrders.AnyAsync(x=>x.ErrandId==errandId,ct);
     public async Task<IReadOnlyList<VendorOrder>> ListOrders(Guid id, bool vendor, int skip, int take, CancellationToken ct) => await db.VendorOrders.AsNoTracking().Include(x => x.Items).Where(x => vendor ? x.VendorId == id : x.CustomerId == id).OrderByDescending(x => x.CreatedAt).Skip(skip).Take(take).ToListAsync(ct);

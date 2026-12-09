@@ -13,6 +13,7 @@ public static class LocalDotEnvConfiguration
         Apply(configuration, values, "Jwt:SigningKey", "ERRANDRUNS_JWT_KEY");
         Apply(configuration, values, "Jwt:Issuer", "ERRANDRUNS_JWT_ISSUER");
         Apply(configuration, values, "Jwt:Audience", "ERRANDRUNS_JWT_AUDIENCE");
+        Apply(configuration, values, "Database:ApplyMigrations", "DATABASE_APPLY_MIGRATIONS");
         Apply(configuration, values, "GoogleMaps:Enabled", "GOOGLE_MAPS_ENABLED");
         Apply(configuration, values, "GoogleMaps:ServerApiKey",
             "GOOGLE_MAPS_SERVER_API_KEY", "GOOGLE_MAPS_API_KEY");
@@ -75,6 +76,7 @@ public static class LocalDotEnvConfiguration
         {
             var environmentValue = Environment.GetEnvironmentVariable(name);
             if (!string.IsNullOrWhiteSpace(environmentValue))
+            
             {
                 configuration[configurationKey] = environmentValue;
                 return;

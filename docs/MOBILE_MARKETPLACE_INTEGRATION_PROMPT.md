@@ -1,26 +1,78 @@
-# Mobile implementation prompt: ErrandRuns restaurants, meals, and checkout
+# Mobile implementation prompt: ErrandRuns vendor stores, products, meals, and checkout
 
-Use this prompt when implementing the customer restaurant experience in the ErrandRuns mobile app.
+Use this prompt when implementing the customer vendor-store experience in the ErrandRuns mobile app.
 
 ## Objective
 
-Build a production-quality restaurant and food-ordering flow using the existing ErrandRuns API. A signed-in Customer must be able to browse restaurants, view available meals, maintain a local cart for one restaurant, place an order, pay through Paystack, and follow the resulting delivery errand.
+Build a production-quality marketplace flow using the existing ErrandRuns API. A signed-in Customer must be able to browse Grocery and Restaurant vendors, view available products or meals, discover top-ranked products, maintain a local cart for one vendor, place an order, pay through Paystack, and follow the resulting delivery errand.
 
 Do not invent endpoints or calculate authoritative prices on the device. Display client-side cart estimates for convenience, but treat the order response and payment response as authoritative. All authenticated calls use `Authorization: Bearer <accessToken>` and the configured `EXPO_PUBLIC_API_BASE_URL`.
 
+## API conventions
+
+- Base URL: `${EXPO_PUBLIC_API_BASE_URL}`; examples below show only the path.
+- Send `Authorization: Bearer <accessToken>` on every JSON marketplace request.
+- Send `Accept: application/json` and `Content-Type: application/json` when a request has a JSON body.
+- API image fields are normally relative paths. Resolve them with `new URL(imageUrl, EXPO_PUBLIC_API_BASE_URL)`; never prepend the base URL twice.
+- Pagination is one-based. Respect `page`, `pageSize`, `totalCount`, and `totalPages`; do not infer that an empty page means the whole catalog is empty.
+- Money values are numeric decimals in NGN. Format with `Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN" })` only for display.
+- Treat the server's order totals, status, availability, and ranking as authoritative.
+
 ## Screens and API flow
 
-### 1. Restaurant list
+### 1. Store discovery
 
 Call:
 
 ```http
+GET /api/v1/marketplace/vendors?type=Grocery&page=1&pageSize=20
 GET /api/v1/marketplace/vendors?type=Restaurant&page=1&pageSize=20
 ```
 
-Render `items`, support pagination, pull-to-refresh, loading/empty/error states, and do not show inactive vendors. Important fields are `id`, `name`, `type`, `address`, `latitude`, and `longitude`.
+`type` is optional and accepts `Grocery` or `Restaurant`. Render `items`, support pagination, pull-to-refresh, loading/empty/error states, and do not show inactive vendors. A store contains:
 
-### 2. Restaurant menu
+```json
+{
+  "id": "vendor-guid",
+  "name": "SPAR Market",
+  "type": "Grocery",
+  "address": "Lekki, Lagos",
+  "latitude": 6.4474,
+  "longitude": 3.4721,
+  "isActive": true,
+  "logoUrl": "/api/v1/marketplace/vendors/vendor-guid/logo",
+  "bannerUrl": "/api/v1/marketplace/vendors/vendor-guid/banner"
+}
+```
+
+Use the logo in store cards and the banner on the store-detail header. Both URLs are nullable; render branded placeholders when absent. The public image endpoints are:
+
+```http
+GET /api/v1/marketplace/vendors/{vendorId}/logo
+GET /api/v1/marketplace/vendors/{vendorId}/banner
+```
+
+### 2. Departments and product discovery
+
+Load the server-supported filters:
+
+```http
+GET /api/v1/marketplace/departments
+```
+
+The response is a string array containing values such as `Fruits & Veggies`, `Meat, Poultry, and Fish`, `Milk & Dairy`, `Bakery`, `Meals`, and `Fast Food`. Use these exact strings in filters.
+
+For a home-screen or discovery carousel, call:
+
+```http
+GET /api/v1/marketplace/products/top-ranked?type=Grocery&department=Fruits%20%26%20Veggies&limit=10
+```
+
+`type` and `department` are optional. Each result already contains customer-ready fields including `rank`, `id`, `storeId`, `store`, `item`, `price`, `currency`, `eta`, `location`, `imageUrl`, `department`, `packageDescription`, `rankingScore`, `unitsSold`, `completedOrders`, and `revenue`. Display the returned order and rank; never recalculate ranking on the device.
+
+Ranking is based on the previous 30 days of completed orders: 45% unit sales, 30% completed-order count, 20% gross revenue, and 5% catalog recency, with logarithmic scaling to reduce domination by a single high-volume product.
+
+### 3. Store catalog
 
 When a restaurant is selected, call:
 
@@ -28,15 +80,36 @@ When a restaurant is selected, call:
 GET /api/v1/marketplace/vendors/{vendorId}/products?page=1&pageSize=20
 ```
 
-Each item contains `id`, `vendorId`, `name`, `description`, `price`, `currency`, `imageUrl`, `stockQuantity`, and `isAvailable`. Disable Add to cart when unavailable or out of stock. Paginate using `totalCount` and `totalPages`.
+Each item contains:
 
-### 3. Cart behavior
+```json
+{
+  "id": "product-guid",
+  "vendorId": "vendor-guid",
+  "name": "Fresh Vine Tomatoes",
+  "description": "Fresh locally sourced tomatoes",
+  "price": 1850,
+  "currency": "NGN",
+  "imageUrl": "/api/v1/marketplace/products/product-guid/image",
+  "stockQuantity": 30,
+  "isAvailable": true,
+  "updatedAt": "2026-12-08T09:00:00Z",
+  "department": "Fruits & Veggies",
+  "packageDescription": "500g",
+  "etaMinMinutes": 15,
+  "etaMaxMinutes": 30
+}
+```
 
-Keep the cart locally until order placement. A cart may contain products from only one vendor. If the customer selects a product from another restaurant, ask whether to clear the existing cart. Enforce quantity `1..100` and never exceed the last known `stockQuantity`.
+Disable Add to cart when `isAvailable` is false or `stockQuantity` is zero. Display `packageDescription` beside the name and show ETA as `etaMinMinutes–etaMaxMinutes min`. Paginate using `totalCount` and `totalPages`. Load a product image through `GET /api/v1/marketplace/products/{productId}/image`; use a placeholder when `imageUrl` is null or the request returns `404`.
+
+### 4. Cart behavior
+
+Keep the cart locally until order placement. A cart may contain products from only one vendor. If the customer selects a product from another store, ask whether to clear the existing cart. Enforce quantity `1..100` and never exceed the last known `stockQuantity`. Store product IDs and quantities as the checkout payload; names, images, and displayed prices are only cached UI data.
 
 Collect a delivery address, latitude, longitude, and optional delivery notes. Prefer an existing saved location from `/api/v1/users/me/locations`, while allowing the customer to choose another geocoded address.
 
-### 4. Place the order
+### 5. Place the order
 
 Call once when the customer confirms the cart:
 
@@ -56,11 +129,39 @@ Content-Type: application/json
 }
 ```
 
-The API revalidates availability, reserves stock, snapshots product names/prices, calculates delivery fees, and returns `id` (the marketplace order ID) plus `errandId`. Persist both IDs. Use `subtotal`, `deliveryFee`, `total`, and `currency` from this response on the checkout screen.
+All line items must belong to the same selected vendor, product IDs must be unique, an order may contain 1–50 distinct products, and each quantity must be 1–100. The API revalidates the vendor and products, reserves stock, snapshots product names/prices, calculates delivery fees, creates the delivery errand, and returns `201 Created` with:
+
+```json
+{
+  "id": "marketplace-order-guid",
+  "vendorId": "vendor-guid",
+  "customerId": "customer-guid",
+  "errandId": "delivery-errand-guid",
+  "deliveryAddress": "12 Admiralty Way, Lekki, Lagos",
+  "subtotal": 3700,
+  "deliveryFee": 1500,
+  "total": 5200,
+  "currency": "NGN",
+  "notes": "Call when you arrive",
+  "status": "Placed",
+  "items": [
+    {
+      "productId": "product-guid",
+      "productName": "Fresh Vine Tomatoes",
+      "quantity": 2,
+      "unitPrice": 1850,
+      "total": 3700
+    }
+  ],
+  "createdAt": "2026-12-08T09:05:00Z"
+}
+```
+
+Persist both `id` and `errandId`. Replace all locally estimated totals with `subtotal`, `deliveryFee`, `total`, and `currency` from this response.
 
 Prevent double submission while this request is running. A validation or conflict response should keep the cart and show the API problem message. If stock changed, refresh the menu and let the customer revise the cart.
 
-### 5. Initialize Paystack checkout
+### 6. Initialize Paystack checkout
 
 Use the returned `errandId`:
 
@@ -76,7 +177,7 @@ Keep the same idempotency key when retrying the same checkout attempt. Do not ge
 
 Open the hosted Paystack URL in the app's secure browser/web authentication session. Never collect card details directly in the mobile app and never consider a redirect alone proof of payment.
 
-### 6. Verify payment
+### 7. Verify payment
 
 After Paystack redirects back to the configured ErrandRuns deep link, close the browser and call:
 
@@ -92,7 +193,7 @@ GET /api/v1/errands/{errandId}/payments/{paymentId}
 
 Offer a Retry verification action for pending network failures. Do not create a second order merely because verification is temporarily unavailable.
 
-### 7. Orders and delivery tracking
+### 8. Orders and delivery tracking
 
 List the customer's marketplace orders with:
 
@@ -100,12 +201,20 @@ List the customer's marketplace orders with:
 GET /api/v1/marketplace/orders?page=1&pageSize=20
 ```
 
-Use the associated `errandId` for delivery status and route progress:
+For the combined marketplace and delivery state, call:
+
+```http
+GET /api/v1/marketplace/orders/{orderId}/tracking
+```
+
+The response contains `orderId`, `orderStatus`, `errandId`, `errandStatus`, `completedStops`, `totalStops`, `currentStop`, `runnerId`, and `updatedAt`. Use it as the primary order-tracking response. Poll only while the tracking screen is visible, approximately every 15–30 seconds, and stop polling terminal completed or cancelled orders. The detailed errand endpoints remain available when the full route model is needed:
 
 ```http
 GET /api/v1/errands/{errandId}
 GET /api/v1/errands/{errandId}/tracking
 ```
+
+Vendor order statuses are `Placed`, `Accepted`, `Preparing`, `ReadyForPickup`, `Completed`, and `Cancelled`. Present these separately from the delivery errand status so the customer can distinguish food preparation from runner delivery.
 
 Map errand states into customer-friendly labels: PendingPayment → Awaiting payment; PaymentConfirmed/SearchingForRunner → Finding a runner; RunnerAssigned/RunnerAccepted → Runner assigned; RunnerEnRoute/AtStop/TaskInProgress/Delivering → In delivery; AwaitingConfirmation → Confirm delivery; Completed → Delivered; Cancelled/Failed → Cancelled or failed.
 
@@ -120,6 +229,39 @@ When the delivery reaches `AwaitingConfirmation`, show the customer's completion
 - Use image placeholders when `imageUrl` is null or fails to load.
 - Cancel stale menu requests when navigating between vendors.
 - Add test coverage for pagination, single-vendor carts, out-of-stock responses, duplicate taps, Paystack cancellation, verification retry, and restored order state after app restart.
+
+## Error mapping
+
+- `400`: invalid address, coordinates, quantities, mixed-vendor cart, or unavailable business operation. Keep the cart and show the API `title`/`detail` plus field validation errors.
+- `401`: refresh the access token once; if refresh fails, return to sign-in without deleting the local cart.
+- `403`: the account is not authorized as a Customer. Do not retry automatically.
+- `404`: the store, product, order, or image no longer exists. Refresh the affected catalog/order.
+- `409`: stock, status, payment, or another concurrent business state changed. Refresh server state and let the customer review before retrying.
+- `429`: respect `Retry-After` and temporarily disable repeated checkout attempts.
+- `5xx`: show a retryable server message and preserve cart/order IDs.
+- Fetch timeout, DNS failure, or offline state: show a connection message. Never label an HTTP validation response as “Couldn't reach the server.”
+
+## Recommended mobile route structure
+
+```text
+/marketplace                         Store discovery and top products
+/marketplace/stores/[vendorId]       Vendor header, departments, catalog
+/marketplace/cart                    Single-vendor cart
+/marketplace/checkout                Address, server order creation, totals
+/marketplace/payment                 Paystack browser and verification state
+/marketplace/orders                  Paginated customer orders
+/marketplace/orders/[orderId]        Preparation and delivery tracking
+```
+
+## Acceptance criteria
+
+- Customers can browse Grocery and Restaurant vendors with working logo/banner fallbacks.
+- Catalog cards show the correct department, package size, price, availability, stock, image, and ETA.
+- The cart cannot mix vendors or submit duplicate product IDs.
+- Checkout uses the server-created marketplace order and its linked `errandId`; it does not create a separate delivery.
+- Payment success appears only after backend verification returns `Confirmed`.
+- Restarting the app restores pending payment/order identifiers and resumes status checks without creating a duplicate order.
+- Customers can distinguish vendor preparation status from runner delivery status and see terminal completion correctly.
 
 ## Related non-marketplace unpaid errand editing
 

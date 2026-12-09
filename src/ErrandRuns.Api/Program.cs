@@ -1379,6 +1379,15 @@ marketplace.MapGet("/vendors",async(VendorType? type,int? page,int? pageSize,Ven
     .WithSummary("Browse active grocery stores and restaurants").Produces<PagedVendors>().RequireAuthorization();
 marketplace.MapGet("/vendors/{vendorId:guid}/products",async(Guid vendorId,int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.Products(vendorId,page??1,pageSize??20,ct)))
     .WithSummary("Browse available products or meals for a vendor").Produces<PagedVendorProducts>().RequireAuthorization();
+marketplace.MapGet("/departments",()=>Results.Ok(ProductDepartmentCatalog.All)).WithSummary("List suggested grocery and food departments").Produces<IReadOnlyList<string>>().RequireAuthorization();
+marketplace.MapGet("/products/top-ranked",async(VendorType? type,string? department,int? limit,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TopProducts(type,department,limit??10,ct)))
+    .WithSummary("List top-ranked available products")
+    .WithDescription("Ranks the last 30 days of completed orders using units sold (45%), completed-order frequency (30%), revenue (20%), and product recency (5%). Log scaling prevents one expensive item from dominating. Unsold products fall back to recency for discovery.")
+    .Produces<IReadOnlyList<TopRankedProduct>>().RequireAuthorization();
+marketplace.MapGet("/vendors/{vendorId:guid}/logo",async(Guid vendorId,VendorMarketplaceService service,CancellationToken ct)=>{var image=await service.BrandImage(vendorId,false,ct);return Results.File(image.Data,image.ContentType,enableRangeProcessing:true);})
+    .WithSummary("Get a vendor company logo").Produces(StatusCodes.Status200OK).AllowAnonymous();
+marketplace.MapGet("/vendors/{vendorId:guid}/banner",async(Guid vendorId,VendorMarketplaceService service,CancellationToken ct)=>{var image=await service.BrandImage(vendorId,true,ct);return Results.File(image.Data,image.ContentType,enableRangeProcessing:true);})
+    .WithSummary("Get a vendor storefront banner").Produces(StatusCodes.Status200OK).AllowAnonymous();
 marketplace.MapGet("/products/{productId:guid}/image",async(Guid productId,VendorMarketplaceService service,CancellationToken ct)=>
 {
     var image=await service.ProductImage(productId,ct);return Results.File(image.Data,image.ContentType,enableRangeProcessing:true);
@@ -1393,6 +1402,9 @@ marketplace.MapPost("/orders",async(PlaceVendorOrder request,VendorMarketplaceSe
 marketplace.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(false,page??1,pageSize??20,ct)))
     .WithSummary("List the signed-in customer's grocery and meal orders").Produces<PagedVendorOrders>()
     .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapGet("/orders/{id:guid}/tracking",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TrackOrder(id,false,ct)))
+    .WithSummary("Track a customer's vendor order and linked delivery errand").Produces<MarketplaceOrderTracking>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
 
 var vendorDashboard=app.MapGroup("/api/v1/vendors/me").WithTags("Vendor dashboard")
     .RequireAuthorization(policy=>policy.RequireRole("Vendor"));
@@ -1402,6 +1414,12 @@ vendorDashboard.MapGet("/profile",async(VendorMarketplaceService service,Cancell
     .WithSummary("Get the vendor profile").Produces<VendorDetails>();
 vendorDashboard.MapPut("/profile",async(UpdateVendor request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateMine(request,ct)))
     .WithSummary("Update vendor profile, location, type, or availability").Produces<VendorDetails>();
+vendorDashboard.MapPut("/profile/logo",async(HttpRequest request,VendorMarketplaceService service,CancellationToken ct)=>{if(!request.HasFormContentType)throw new BadHttpRequestException("Logo upload requires multipart/form-data.");var file=(await request.ReadFormAsync(ct)).Files.GetFile("image")??throw new ArgumentException("An image file is required.");var upload=await ProfilePictureValidator.Read(file,ct);return Results.Ok(await service.UploadBrandImage(false,upload.Data,upload.ContentType,ct));})
+    .WithSummary("Upload or replace the vendor company logo").WithDescription("Accepts multipart/form-data field image containing JPEG, PNG, or WebP up to 5 MB.").Produces<VendorDetails>();
+vendorDashboard.MapDelete("/profile/logo",async(VendorMarketplaceService service,CancellationToken ct)=>{await service.RemoveBrandImage(false,ct);return Results.NoContent();}).WithSummary("Remove the vendor logo").Produces(StatusCodes.Status204NoContent);
+vendorDashboard.MapPut("/profile/banner",async(HttpRequest request,VendorMarketplaceService service,CancellationToken ct)=>{if(!request.HasFormContentType)throw new BadHttpRequestException("Banner upload requires multipart/form-data.");var file=(await request.ReadFormAsync(ct)).Files.GetFile("image")??throw new ArgumentException("An image file is required.");var upload=await ProfilePictureValidator.Read(file,ct);return Results.Ok(await service.UploadBrandImage(true,upload.Data,upload.ContentType,ct));})
+    .WithSummary("Upload or replace the vendor storefront banner").WithDescription("Accepts multipart/form-data field image containing JPEG, PNG, or WebP up to 5 MB.").Produces<VendorDetails>();
+vendorDashboard.MapDelete("/profile/banner",async(VendorMarketplaceService service,CancellationToken ct)=>{await service.RemoveBrandImage(true,ct);return Results.NoContent();}).WithSummary("Remove the vendor banner").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapGet("/products",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyProducts(page??1,pageSize??20,ct)))
     .WithSummary("List all products including unavailable products").Produces<PagedVendorProducts>();
 vendorDashboard.MapPost("/products",async(SaveVendorProduct request,VendorMarketplaceService service,CancellationToken ct)=>Results.Created("",await service.AddProduct(request,ct)))
@@ -1421,6 +1439,8 @@ vendorDashboard.MapDelete("/products/{id:guid}",async(Guid id,VendorMarketplaceS
     .WithSummary("Delete a product").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(true,page??1,pageSize??20,ct)))
     .WithSummary("List orders received by the vendor").Produces<PagedVendorOrders>();
+vendorDashboard.MapGet("/orders/{id:guid}/tracking",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TrackOrder(id,true,ct)))
+    .WithSummary("Track vendor preparation and linked runner delivery progress").Produces<MarketplaceOrderTracking>();
 vendorDashboard.MapPut("/orders/{id:guid}/status",async(Guid id,UpdateVendorOrderStatus request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateOrder(id,request,ct)))
     .WithSummary("Accept, prepare, ready, complete, or cancel an order").Produces<VendorOrderDetails>();
 vendorDashboard.MapGet("/analytics",async(VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.Analytics(ct)))

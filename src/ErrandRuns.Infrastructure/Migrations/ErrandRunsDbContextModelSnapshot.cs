@@ -835,6 +835,14 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("nvarchar(500)");
 
+                    b.Property<string>("BannerContentType")
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<byte[]>("BannerData")
+                        .HasMaxLength(5242880)
+                        .HasColumnType("varbinary(max)");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
 
@@ -844,6 +852,14 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.Property<decimal>("Latitude")
                         .HasPrecision(9, 6)
                         .HasColumnType("decimal(9,6)");
+
+                    b.Property<string>("LogoContentType")
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<byte[]>("LogoData")
+                        .HasMaxLength(5242880)
+                        .HasColumnType("varbinary(max)");
 
                     b.Property<decimal>("Longitude")
                         .HasPrecision(9, 6)
@@ -953,10 +969,21 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasMaxLength(3)
                         .HasColumnType("nvarchar(3)");
 
+                    b.Property<string>("Department")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
                     b.Property<string>("Description")
                         .IsRequired()
                         .HasMaxLength(2000)
                         .HasColumnType("nvarchar(2000)");
+
+                    b.Property<int>("EtaMaxMinutes")
+                        .HasColumnType("int");
+
+                    b.Property<int>("EtaMinMinutes")
+                        .HasColumnType("int");
 
                     b.Property<string>("ImageContentType")
                         .HasMaxLength(40)
@@ -978,6 +1005,10 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasMaxLength(160)
                         .HasColumnType("nvarchar(160)");
 
+                    b.Property<string>("PackageDescription")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
                     b.Property<decimal>("Price")
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
@@ -992,6 +1023,8 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasColumnType("uniqueidentifier");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("Department", "IsAvailable");
 
                     b.HasIndex("VendorId", "IsAvailable");
 
