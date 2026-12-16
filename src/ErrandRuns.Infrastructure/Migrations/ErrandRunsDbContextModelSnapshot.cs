@@ -824,6 +824,33 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.ToTable("SavedLocationCategories", "identity");
                 });
 
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.ProductWishlistItem", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProductId");
+
+                    b.HasIndex("CustomerId", "CreatedAt");
+
+                    b.HasIndex("CustomerId", "ProductId")
+                        .IsUnique();
+
+                    b.ToTable("ProductWishlistItems", "marketplace");
+                });
+
             modelBuilder.Entity("ErrandRuns.Domain.Vendors.Vendor", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1029,6 +1056,61 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.HasIndex("VendorId", "IsAvailable");
 
                     b.ToTable("VendorProducts", "marketplace");
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorPromotion", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("nvarchar(3)");
+
+                    b.Property<string>("Description")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<DateTimeOffset>("EndsAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("PromotionalPrice")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<DateTimeOffset>("StartsAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("nvarchar(160)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("VendorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("VendorId", "IsActive", "EndsAt");
+
+                    b.HasIndex("ProductId", "IsActive", "StartsAt", "EndsAt");
+
+                    b.ToTable("VendorPromotions", "marketplace");
                 });
 
             modelBuilder.Entity("ErrandRuns.Infrastructure.Identity.ApplicationUser", b =>
@@ -1511,6 +1593,21 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.ProductWishlistItem", b =>
+                {
+                    b.HasOne("ErrandRuns.Infrastructure.Identity.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("ErrandRuns.Domain.Vendors.VendorProduct", null)
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("ErrandRuns.Domain.Vendors.Vendor", b =>
                 {
                     b.HasOne("ErrandRuns.Infrastructure.Identity.ApplicationUser", null)
@@ -1583,6 +1680,21 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .WithMany()
                         .HasForeignKey("VendorId")
                         .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorPromotion", b =>
+                {
+                    b.HasOne("ErrandRuns.Domain.Vendors.VendorProduct", null)
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("ErrandRuns.Domain.Vendors.Vendor", null)
+                        .WithMany()
+                        .HasForeignKey("VendorId")
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });
 

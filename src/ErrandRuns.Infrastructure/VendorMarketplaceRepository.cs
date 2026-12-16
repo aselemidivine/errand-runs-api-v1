@@ -26,6 +26,7 @@ public sealed class VendorMarketplaceRepository(ErrandRunsDbContext db) : IVendo
     }
     public Task<VendorOrder?> FindOrder(Guid id, CancellationToken ct) => db.VendorOrders.Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == id, ct);
     public Task<bool> HasOrderForErrand(Guid errandId,CancellationToken ct)=>db.VendorOrders.AnyAsync(x=>x.ErrandId==errandId,ct);
+    public Task<Guid?> FindVendorOwnerForErrand(Guid errandId,CancellationToken ct)=>db.VendorOrders.Where(x=>x.ErrandId==errandId).Join(db.Vendors,vendorOrder=>vendorOrder.VendorId,vendor=>vendor.Id,(vendorOrder,vendor)=> (Guid?)vendor.OwnerId).SingleOrDefaultAsync(ct);
     public async Task<IReadOnlyList<VendorOrder>> ListOrders(Guid id, bool vendor, int skip, int take, CancellationToken ct) => await db.VendorOrders.AsNoTracking().Include(x => x.Items).Where(x => vendor ? x.VendorId == id : x.CustomerId == id).OrderByDescending(x => x.CreatedAt).Skip(skip).Take(take).ToListAsync(ct);
     public Task<int> CountOrders(Guid id, bool vendor, CancellationToken ct) => db.VendorOrders.CountAsync(x => vendor ? x.VendorId == id : x.CustomerId == id, ct);
     public async Task<VendorAnalytics> Analytics(Guid vendorId, CancellationToken ct)

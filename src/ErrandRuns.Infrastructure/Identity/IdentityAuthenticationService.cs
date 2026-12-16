@@ -141,6 +141,10 @@ public sealed class IdentityAuthenticationService(
                     ? -entry.Amount : entry.Amount) > 0))
             throw new DomainException("Withdraw your available runner earnings before deleting your account.");
 
+        var vendor = await db.Vendors.SingleOrDefaultAsync(value => value.OwnerId == userId, ct);
+        if (vendor is not null && await db.VendorOrders.AnyAsync(order => order.VendorId == vendor.Id, ct))
+            throw new DomainException("This vendor account has marketplace order history that must be retained for customer support and financial reconciliation. Contact ErrandRuns support to close the store and request account erasure.");
+
         // Identity and cleanup share this DbContext. On SQL Server, commit the
         // cleanup and account removal together so a failed delete rolls back.
         await using var transaction = db.Database.IsRelational()
@@ -152,6 +156,14 @@ public sealed class IdentityAuthenticationService(
             .Where(value => value.RunnerId == userId).ToListAsync(ct));
         db.Reviews.RemoveRange(await db.Reviews
             .Where(value=>value.ReviewerId==userId||value.RevieweeId==userId).ToListAsync(ct));
+        if (vendor is not null)
+        {
+            db.VendorPromotions.RemoveRange(await db.VendorPromotions
+                .Where(value => value.VendorId == vendor.Id).ToListAsync(ct));
+            db.VendorProducts.RemoveRange(await db.VendorProducts
+                .Where(value => value.VendorId == vendor.Id).ToListAsync(ct));
+            db.Vendors.Remove(vendor);
+        }
         await db.SaveChangesAsync(ct);
 
         var result = await users.DeleteAsync(user);

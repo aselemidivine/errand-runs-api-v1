@@ -204,6 +204,8 @@ The PUT request uses the same metadata body as creation. Require confirmation be
 
 ## Order management
 
+Customer marketplace orders use the same dynamic pricing engine as other ErrandRuns errands. The service fee is calculated from the vendor-to-delivery route, distance beyond the included threshold, number of stops, package weight, perishable handling, grocery/food category, Lagos traffic period, surge, and applicable discount. Vendors must display the order's server-snapshotted `deliveryFee` and `total`; they must not recalculate either value in the dashboard.
+
 ```http
 GET /api/v1/vendors/me/orders?page=1&pageSize=20
 PUT /api/v1/vendors/me/orders/{orderId}/status
@@ -234,6 +236,35 @@ GET /api/v1/marketplace/products/top-ranked?type=Grocery&department=Fruits%20%26
 ```
 
 The optional filters are `type` and `department`; `limit` is server-bounded. Ranking uses completed orders from the last 30 days: 45% unit sales, 30% completed-order count, 20% gross revenue, and 5% catalog recency. Sales inputs use logarithmic scaling so one high-volume item cannot permanently dominate. The response contains `rank`, `rankingScore`, `unitsSold`, `completedOrders`, and `revenue`, plus customer-ready store, item, price, ETA, location, image, department, and package fields. Display the returned rank; do not recalculate it on the client.
+
+## Product promotions and price slashes
+
+Vendors can create a scheduled price slash for any product they own:
+
+```http
+POST /api/v1/vendors/me/promotions
+Content-Type: application/json
+
+{
+  "productId": "product-guid",
+  "title": "Weekend price slash",
+  "description": "Save on fresh tomatoes this weekend.",
+  "promotionalPrice": 1500,
+  "startsAt": "2026-12-11T00:00:00+01:00",
+  "endsAt": "2026-12-14T00:00:00+01:00",
+  "isActive": true
+}
+```
+
+The promotional price must be positive and lower than the product's current regular price. The end time must be after the start time and in the future. The API returns `originalPrice`, `promotionalPrice`, `savings`, `discountPercentage`, scheduling fields, and `isCurrentlyAvailable`.
+
+```http
+GET    /api/v1/vendors/me/promotions?page=1&pageSize=20
+PUT    /api/v1/vendors/me/promotions/{promotionId}
+DELETE /api/v1/vendors/me/promotions/{promotionId}
+```
+
+The vendor list includes active, inactive, scheduled, and expired promotions. Editing cannot move an existing promotion to another product; create a new promotion instead. Checkout validates the active time window again and snapshots the discounted price server-side, so the dashboard or mobile client must never calculate the authoritative order discount.
 
 ## Customer-facing verification
 

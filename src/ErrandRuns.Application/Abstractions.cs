@@ -488,7 +488,7 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
         if (errand.CustomerId != current.UserId && errand.RunnerId != current.UserId)
             throw new UnauthorizedAccessException();
         static ErrandParticipant? MapParticipant(AccountDetails? account) => account is null ? null :
-            new(account.Id, account.DisplayName, account.PhoneNumber, account.ProfilePictureUrl, account.ProfilePictureUpdatedAt,account.Rating,account.ReviewCount);
+            new(account.Id, account.DisplayName, account.PhoneNumber, account.ProfilePictureUrl, account.ProfilePictureUpdatedAt,account.Rating,account.ReviewCount,account.Bio);
         var customer = await accounts.GetAccount(errand.CustomerId, ct);
         var runner = errand.RunnerId is Guid runnerId ? await accounts.GetAccount(runnerId, ct) : null;
         return new(MapParticipant(customer), MapParticipant(runner));
@@ -502,5 +502,5 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
     public static ErrandDetails ToDetails(Errand e) => MapDetails(e);
 }
 
-public sealed record ErrandParticipant(Guid Id, string DisplayName, string? PhoneNumber, string? ProfilePictureUrl, DateTimeOffset? ProfilePictureUpdatedAt,decimal Rating,int ReviewCount);
+public sealed record ErrandParticipant(Guid Id, string DisplayName, string? PhoneNumber, string? ProfilePictureUrl, DateTimeOffset? ProfilePictureUpdatedAt,decimal Rating,int ReviewCount,string? Bio = null);
 public sealed record ErrandParticipants(ErrandParticipant? Customer, ErrandParticipant? Runner);

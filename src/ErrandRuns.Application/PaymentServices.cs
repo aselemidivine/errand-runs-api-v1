@@ -13,7 +13,8 @@ public sealed class CustomerPaymentService(
     IAuthenticationService accounts,
     INotificationPublisher notifications,
     ICurrentUser current,
-    IClock clock)
+    IClock clock,
+    IVendorMarketplaceRepository? marketplace = null)
 {
     public async Task<ErrandPaymentDetails> Initialize(
         Guid errandId,
@@ -149,6 +150,13 @@ public sealed class CustomerPaymentService(
                 "Your errand payment was confirmed and runner matching can begin.",
                 payment.ErrandId,
                 ct);
+            var vendorOwnerId = marketplace is null
+                ? null
+                : await marketplace.FindVendorOwnerForErrand(payment.ErrandId, ct);
+            if (vendorOwnerId is Guid vendorId)
+                await notifications.Publish(vendorId,NotificationType.Payment,
+                    "Marketplace order paid","Customer payment was confirmed. You can begin preparing the order.",
+                    payment.ErrandId,ct);
             await NotifyNearbyRunners(errand, ct);
         }
         else if (result.IsFinalFailure)

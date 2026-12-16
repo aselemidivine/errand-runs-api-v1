@@ -27,4 +27,19 @@ public sealed class VendorProductTests
         Assert.Throws<DomainException>(() => product.SetImage(new byte[8],
             "image/svg+xml", DateTimeOffset.UtcNow));
     }
+
+    [Fact]
+    public void Reserved_stock_can_be_returned_before_an_unpaid_order_is_replaced()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var product = new VendorProduct(Guid.NewGuid(), Guid.NewGuid(), "Rice",
+            null, 3000, null, 5, now);
+
+        product.Reserve(3, now);
+        Assert.Equal(2, product.StockQuantity);
+        product.Restock(3, now.AddMinutes(1));
+
+        Assert.Equal(5, product.StockQuantity);
+        Assert.True(product.IsAvailable);
+    }
 }

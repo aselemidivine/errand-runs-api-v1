@@ -107,9 +107,38 @@ Disable Add to cart when `isAvailable` is false or `stockQuantity` is zero. Disp
 
 Keep the cart locally until order placement. A cart may contain products from only one vendor. If the customer selects a product from another store, ask whether to clear the existing cart. Enforce quantity `1..100` and never exceed the last known `stockQuantity`. Store product IDs and quantities as the checkout payload; names, images, and displayed prices are only cached UI data.
 
+### Promotions and price slashes
+
+Load the selected store's currently active offers:
+
+```http
+GET /api/v1/marketplace/vendors/{vendorId}/promotions?page=1&pageSize=20
+```
+
+Each promotion includes `productId`, `originalPrice`, `promotionalPrice`, `savings`, `discountPercentage`, `startsAt`, `endsAt`, `isCurrentlyAvailable`, and product image/name fields. Join promotions to catalog cards by `productId`; show the original price with a strikethrough and emphasize `promotionalPrice`. Do not submit a promotion ID during checkout. Submit the normal product ID and quantity—the backend rechecks the promotion window and writes the correct effective unit price into the order snapshot. If an offer expires between cart and checkout, accept the order response as authoritative and require the customer to review changed totals before payment.
+
+### Customer wishlist
+
+```http
+POST   /api/v1/marketplace/wishlist/{productId}
+GET    /api/v1/marketplace/wishlist?page=1&pageSize=20
+DELETE /api/v1/marketplace/wishlist/{productId}
+```
+
+POST is idempotent: tapping the heart repeatedly does not create duplicates. The paged wishlist response includes vendor and product details, availability, stock, original/effective prices, savings, image, department, package description, ETA, and current promotion fields. DELETE returns `204`; remove the item optimistically but restore it if the request fails. A wishlisted product may later become unavailable or its vendor may close, so use `isAvailable` to disable Add to cart without silently deleting the saved item.
+
 Collect a delivery address, latitude, longitude, and optional delivery notes. Prefer an existing saved location from `/api/v1/users/me/locations`, while allowing the customer to choose another geocoded address.
 
 ### 5. Place the order
+
+Before creating the order, request the authoritative cart and platform-delivery estimate:
+
+```http
+POST /api/v1/marketplace/orders/estimate
+Content-Type: application/json
+```
+
+Send the same body documented below for order creation. This endpoint does not reserve stock. It returns `merchandise`, `serviceFee`, `total`, `items`, and a `breakdown` containing base fee, route distance, distance fee, stop fee, weight fee, perishable handling fee, category multiplier, Lagos traffic multiplier, surge multiplier, discount, and final total. Display the merchandise subtotal, platform/delivery fee, and grand total as separate rows. Treat the result as an estimate until order creation because stock, promotions, traffic period, or prices may change.
 
 Call once when the customer confirms the cart:
 
@@ -158,6 +187,28 @@ All line items must belong to the same selected vendor, product IDs must be uniq
 ```
 
 Persist both `id` and `errandId`. Replace all locally estimated totals with `subtotal`, `deliveryFee`, `total`, and `currency` from this response.
+
+### Update an unpaid marketplace order
+
+Customers may replace the cart, delivery address/coordinates, and notes while the vendor order is still `Placed` and its linked errand is still `PendingPayment`:
+
+```http
+PUT /api/v1/marketplace/orders/{orderId}
+Content-Type: application/json
+
+{
+  "vendorId": "vendor-guid",
+  "items": [
+    { "productId": "product-guid", "quantity": 3 }
+  ],
+  "deliveryAddress": "20 Admiralty Way, Lekki, Lagos",
+  "latitude": 6.4432,
+  "longitude": 3.4701,
+  "notes": "Use the side entrance"
+}
+```
+
+The vendor cannot be changed. The backend atomically returns previously reserved quantities to stock, validates and reserves the replacement cart, reapplies active promotions, recalculates the route-based platform fee, replaces the linked errand route/items, and invalidates any previous pending checkout. After a successful update, discard the old `paymentId`, checkout URL, provider reference, and idempotency key. Show the returned totals and require the customer to start a fresh checkout. Updates are rejected after payment confirmation or vendor acceptance.
 
 Prevent double submission while this request is running. A validation or conflict response should keep the cart and show the API problem message. If stock changed, refresh the menu and let the customer revise the cart.
 

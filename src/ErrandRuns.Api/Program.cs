@@ -108,6 +108,7 @@ builder.Services.AddScoped<IUserPreferenceRepository, UserPreferenceRepository>(
 builder.Services.AddScoped<ICommunicationRepository, CommunicationRepository>();
 builder.Services.AddScoped<IReviewRepository, ReviewRepository>();
 builder.Services.AddScoped<IVendorMarketplaceRepository, VendorMarketplaceRepository>();
+builder.Services.AddScoped<IMarketplaceEngagementRepository, MarketplaceEngagementRepository>();
 builder.Services.AddScoped<IAuthenticationService, IdentityAuthenticationService>();
 builder.Services.AddSingleton<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
 builder.Services.AddScoped<ErrandService>();
@@ -125,6 +126,7 @@ builder.Services.AddScoped<UserPreferenceService>();
 builder.Services.AddScoped<ReviewService>();
 builder.Services.AddScoped<LocationDiscoveryService>();
 builder.Services.AddScoped<VendorMarketplaceService>();
+builder.Services.AddScoped<MarketplaceEngagementService>();
 builder.Services.AddSingleton<IRealtimeCommunications, SignalRCommunications>();
 builder.Services.AddScoped<IRunnerMatchingService, RunnerMatchingService>();
 builder.Services.AddSingleton(new RunnerCompensationPolicy(
@@ -640,7 +642,7 @@ auth.MapPost(
                     return Results.Accepted(value:new TwoFactorRequired(challenge.Id,method,challenge.ExpiresAt,developmentCode));
                 }
                 await notifications.Publish(result.Account!.Id, NotificationType.System,
-                    "New sign-in", "Your ErrandRuns account was signed in with your password.", null, ct);
+                    "New sign-in", $"You just logged into your ErrandRuns account from {LoginDeviceName(httpContext)}.", null, ct);
                 return Results.Ok(await tokens.Issue(result.Account,httpContext));
             }
             return Results.Problem(
@@ -655,14 +657,16 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .AllowAnonymous();
 
-auth.MapPost("/login/2fa",async(VerifyLoginTwoFactor request,HttpContext context,ErrandRunsDbContext db,UserManager<ApplicationUser> users,IAuthenticationService accounts,JwtTokenIssuer tokens,IClock clock,IConfiguration configuration,CancellationToken ct)=>
+auth.MapPost("/login/2fa",async(VerifyLoginTwoFactor request,HttpContext context,ErrandRunsDbContext db,UserManager<ApplicationUser> users,IAuthenticationService accounts,JwtTokenIssuer tokens,IClock clock,IConfiguration configuration,INotificationPublisher notifications,CancellationToken ct)=>
 {
     var challenge=await db.LoginChallenges.SingleOrDefaultAsync(x=>x.Id==request.ChallengeId,ct)??throw new UnauthorizedAccessException("Login challenge is invalid.");
     if(!challenge.CanUse(clock.UtcNow))throw new UnauthorizedAccessException("Login challenge is expired or locked.");
     var user=await users.FindByIdAsync(challenge.UserId.ToString())??throw new UnauthorizedAccessException();
     var valid=challenge.Method=="authenticator"?await users.VerifyTwoFactorTokenAsync(user,TokenOptions.DefaultAuthenticatorProvider,request.Code):SecurityCode.Verify(configuration,challenge.Id,request.Code,challenge.CodeHash);
     if(!valid){challenge.Fail();await db.SaveChangesAsync(ct);throw new UnauthorizedAccessException("Two-factor code is incorrect.");}
-    challenge.Use(clock.UtcNow);await db.SaveChangesAsync(ct);var account=await accounts.GetAccount(user.Id,ct)??throw new UnauthorizedAccessException();return Results.Ok(await tokens.Issue(account,context,ct));
+    challenge.Use(clock.UtcNow);await db.SaveChangesAsync(ct);var account=await accounts.GetAccount(user.Id,ct)??throw new UnauthorizedAccessException();
+    await notifications.Publish(account.Id,NotificationType.System,"New sign-in",$"You just logged into your ErrandRuns account from {LoginDeviceName(context)} after two-factor verification.",null,ct);
+    return Results.Ok(await tokens.Issue(account,context,ct));
 }).WithSummary("Complete a password login with SMS or authenticator code").Produces<AuthenticationResponse>().ProducesProblem(StatusCodes.Status401Unauthorized).AllowAnonymous();
 
 auth.MapGet("/security",async(ICurrentUser current,UserManager<ApplicationUser> users,CancellationToken ct)=>
@@ -703,7 +707,7 @@ auth.MapPost(
             var result = await accounts.AuthenticateGoogle(identity, request.Role, ct);
             if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
             await notifications.Publish(result.Account!.Id, NotificationType.System,
-                "New sign-in", "Your ErrandRuns account was signed in with Google.", null, ct);
+                "New sign-in", $"You just logged into your ErrandRuns account from {LoginDeviceName(httpContext)} with Google.", null, ct);
             return Results.Ok(await tokens.Issue(result.Account,httpContext));
         })
     .WithSummary("Register or sign in with Google")
@@ -1399,15 +1403,41 @@ marketplace.MapPost("/orders",async(PlaceVendorOrder request,VendorMarketplaceSe
   .WithDescription("Creates an order and a PendingPayment errand. Use the returned errandId with the existing payment checkout endpoint; after payment it becomes available to nearby runners.")
   .Produces<VendorOrderDetails>(StatusCodes.Status201Created).ProducesProblem(StatusCodes.Status400BadRequest)
   .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapPost("/orders/estimate",async(PlaceVendorOrder request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.EstimateOrder(request,ct)))
+    .WithSummary("Estimate marketplace merchandise, platform delivery fee, and total before creating an order")
+    .WithDescription("Uses the vendor-to-customer route, Lagos time/traffic, grocery or food category, perishable handling, active promotions, and current product prices. The estimate does not reserve stock.")
+    .Produces<MarketplaceEstimate>().RequireAuthorization(policy=>policy.RequireRole("Customer"));
 marketplace.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(false,page??1,pageSize??20,ct)))
     .WithSummary("List the signed-in customer's grocery and meal orders").Produces<PagedVendorOrders>()
     .RequireAuthorization(policy=>policy.RequireRole("Customer"));
 marketplace.MapGet("/orders/{id:guid}/tracking",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TrackOrder(id,false,ct)))
     .WithSummary("Track a customer's vendor order and linked delivery errand").Produces<MarketplaceOrderTracking>()
     .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapPut("/orders/{id:guid}",async(Guid id,PlaceVendorOrder request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateCustomerOrder(id,request,ct)))
+    .WithSummary("Replace an unpaid marketplace order's cart and delivery address")
+    .WithDescription("Only Placed orders whose linked errand is PendingPayment can be changed. Atomically releases old stock, reserves replacement stock, recalculates promotions and platform fee, updates the linked errand, and invalidates the previous pending checkout.")
+    .Produces<VendorOrderDetails>().RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapGet("/vendors/{vendorId:guid}/promotions",async(Guid vendorId,int? page,int? pageSize,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.Promotions(vendorId,false,page??1,pageSize??20,ct)))
+    .WithSummary("List a vendor's currently active product promotions").Produces<PagedVendorPromotions>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapGet("/wishlist",async(int? page,int? pageSize,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.Wishlist(page??1,pageSize??20,ct)))
+    .WithSummary("List the signed-in customer's wishlisted products").Produces<PagedWishlist>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapPost("/wishlist/{productId:guid}",async(Guid productId,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.AddWishlist(productId,ct)))
+    .WithSummary("Add a product to the customer wishlist; repeated calls are idempotent").Produces<WishlistProductDetails>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapDelete("/wishlist/{productId:guid}",async(Guid productId,MarketplaceEngagementService service,CancellationToken ct)=>{await service.RemoveWishlist(productId,ct);return Results.NoContent();})
+    .WithSummary("Remove a product from the customer wishlist").Produces(StatusCodes.Status204NoContent)
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
 
 var vendorDashboard=app.MapGroup("/api/v1/vendors/me").WithTags("Vendor dashboard")
     .RequireAuthorization(policy=>policy.RequireRole("Vendor"));
+vendorDashboard.MapDelete("/account",async([FromBody] DeleteAccountRequest request,ICurrentUser current,IAuthenticationService accounts,CancellationToken ct)=>
+    {await accounts.DeleteAccount(current.UserId,request,ct);return Results.NoContent();})
+    .WithSummary("Delete the signed-in vendor account")
+    .WithDescription("Requires the current password. Rejects deletion when open errands, unsettled payouts/earnings, or marketplace order history must be retained. When safe, removes the vendor profile/catalogue, invalidates login, and retains required financial/audit records.")
+    .Produces(StatusCodes.Status204NoContent).ProducesProblem(StatusCodes.Status409Conflict)
+    .RequireRateLimiting("sensitive");
 vendorDashboard.MapPost("/profile",async(CreateVendor request,VendorMarketplaceService service,CancellationToken ct)=>Results.Created("/api/v1/vendors/me",await service.CreateVendor(request,ct)))
     .WithSummary("Create the vendor's grocery store or restaurant profile").Produces<VendorDetails>(StatusCodes.Status201Created);
 vendorDashboard.MapGet("/profile",async(VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.GetMine(ct)))
@@ -1437,6 +1467,14 @@ vendorDashboard.MapDelete("/products/{id:guid}/image",async(Guid id,VendorMarket
     .WithSummary("Remove a product image").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapDelete("/products/{id:guid}",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>{await service.DeleteProduct(id,ct);return Results.NoContent();})
     .WithSummary("Delete a product").Produces(StatusCodes.Status204NoContent);
+vendorDashboard.MapGet("/promotions",async(int? page,int? pageSize,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.MyPromotions(page??1,pageSize??20,ct)))
+    .WithSummary("List all vendor promotions including scheduled, inactive, and expired offers").Produces<PagedVendorPromotions>();
+vendorDashboard.MapPost("/promotions",async(SaveVendorPromotion request,MarketplaceEngagementService service,CancellationToken ct)=>Results.Created("",await service.CreatePromotion(request,ct)))
+    .WithSummary("Create a time-bounded promotional price for a store product").Produces<VendorPromotionDetails>(StatusCodes.Status201Created);
+vendorDashboard.MapPut("/promotions/{id:guid}",async(Guid id,SaveVendorPromotion request,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.UpdatePromotion(id,request,ct)))
+    .WithSummary("Update a product promotion").Produces<VendorPromotionDetails>();
+vendorDashboard.MapDelete("/promotions/{id:guid}",async(Guid id,MarketplaceEngagementService service,CancellationToken ct)=>{await service.DeletePromotion(id,ct);return Results.NoContent();})
+    .WithSummary("Delete a product promotion").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(true,page??1,pageSize??20,ct)))
     .WithSummary("List orders received by the vendor").Produces<PagedVendorOrders>();
 vendorDashboard.MapGet("/orders/{id:guid}/tracking",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TrackOrder(id,true,ct)))
@@ -1770,6 +1808,13 @@ errands.MapPost(
         policy => policy.RequireRole("Runner"));
 
 // Start the web application and begin accepting HTTP requests.
+static string LoginDeviceName(HttpContext context)
+{
+    var device = context.Request.Headers["X-Device-Name"].ToString().Trim();
+    if (string.IsNullOrWhiteSpace(device)) device = "this device";
+    return device.Length <= 120 ? device : device[..120];
+}
+
 app.Run();
 
 /// <summary>
