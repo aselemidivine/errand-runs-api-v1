@@ -441,9 +441,10 @@ if (app.Environment.IsDevelopment())
             .MigrateAsync();
     }
 
-    if (!databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
+    if (app.Environment.IsDevelopment() &&
+        !databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
     {
-        await DevelopmentTestRunnerSeeder.VerifyConfiguredRunner(
+        await DevelopmentTestRunnerSeeder.VerifyConfiguredRunners(
             app.Services, builder.Configuration, Log.Logger);
     }
 

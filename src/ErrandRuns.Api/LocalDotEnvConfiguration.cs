@@ -31,6 +31,7 @@ public static class LocalDotEnvConfiguration
         Apply(configuration, values, "MobileApp:PaymentRedirectUrl", "MOBILE_APP_PAYMENT_REDIRECT_URL");
         // Remove this value when the automatic test verification is no longer needed.
         Apply(configuration, values, "Testing:AutoVerifyRunnerEmail", "TEST_AUTO_VERIFY_RUNNER_EMAIL");
+        Apply(configuration, values, "Testing:AutoVerifyRunnerEmails", "TEST_AUTO_VERIFY_RUNNER_EMAILS");
         Apply(configuration, values, "GoogleAuthentication:Enabled", "GOOGLE_AUTH_ENABLED");
         Apply(configuration, values, "GoogleAuthentication:ClientIdsCsv", "GOOGLE_OAUTH_CLIENT_IDS");
     }

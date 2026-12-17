@@ -64,7 +64,17 @@ public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> op
 public sealed class ReviewRepository(ErrandRunsDbContext db):IReviewRepository
 {
     public Task<ErrandReview?> Find(Guid errandId,Guid reviewerId,CancellationToken ct)=>db.Reviews.SingleOrDefaultAsync(x=>x.ErrandId==errandId&&x.ReviewerId==reviewerId,ct);
-    public async Task<IReadOnlyList<ReviewListItem>> ListForUser(Guid userId,int skip,int take,CancellationToken ct)=>await db.Reviews.AsNoTracking().Where(x=>x.RevieweeId==userId).Join(db.Users.AsNoTracking(),x=>x.ReviewerId,u=>u.Id,(x,u)=>new ReviewListItem(x.Id,x.ErrandId,x.ReviewerId,u.DisplayName,x.Rating,x.Comment==""?null:x.Comment,x.CreatedAt)).OrderByDescending(x=>x.CreatedAt).Skip(skip).Take(Math.Clamp(take,1,100)).ToListAsync(ct);
+    public async Task<IReadOnlyList<ReviewListItem>> ListForUser(Guid userId,int skip,int take,CancellationToken ct)
+    {
+        var query=db.Reviews.AsNoTracking().Where(review=>review.RevieweeId==userId)
+            .Join(db.Users.AsNoTracking(),review=>review.ReviewerId,user=>user.Id,
+                (review,user)=>new{Review=review,ReviewerName=user.DisplayName})
+            .OrderByDescending(value=>value.Review.CreatedAt)
+            .Skip(Math.Max(0,skip)).Take(Math.Clamp(take,1,100));
+        return await query.Select(value=>new ReviewListItem(value.Review.Id,value.Review.ErrandId,
+            value.Review.ReviewerId,value.ReviewerName,value.Review.Rating,
+            value.Review.Comment==""?null:value.Review.Comment,value.Review.CreatedAt)).ToListAsync(ct);
+    }
     public Task<int> CountForUser(Guid userId,CancellationToken ct)=>db.Reviews.CountAsync(x=>x.RevieweeId==userId,ct);
     public async Task<RatingSummary> RatingForUser(Guid userId,CancellationToken ct){var q=db.Reviews.Where(x=>x.RevieweeId==userId);var count=await q.CountAsync(ct);var average=count==0?0m:await q.AverageAsync(x=>(decimal)x.Rating,ct);return new(Math.Round(average,2),count);}
     public void Add(ErrandReview review)=>db.Reviews.Add(review);

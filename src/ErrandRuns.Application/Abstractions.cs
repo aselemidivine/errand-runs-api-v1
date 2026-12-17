@@ -247,7 +247,7 @@ public sealed record NearbyRunnerSummary(Guid RunnerId, string DisplayName, deci
     IReadOnlyList<RunnerSpecialty>? Specialties = null);
 public sealed record PagedNearbyRunners(IReadOnlyList<NearbyRunnerSummary> Items, int Page,
     int PageSize, int TotalCount, int TotalPages);
-public sealed record RunnerJobSummary(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status, int StopCount, MoneyDetails ExpectedEarnings, DateTimeOffset? ScheduledFor);
+public sealed record RunnerJobSummary(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status, int StopCount, MoneyDetails ExpectedEarnings, DateTimeOffset? ScheduledFor, DateTimeOffset CreatedAt, DateTimeOffset? LastStopCompletedAt);
 public sealed record PagedRunnerJobs(IReadOnlyList<RunnerJobSummary> Items, int Page, int PageSize, int TotalCount, int TotalPages);
 public sealed record RunnerJobDetails(ErrandDetails Errand, MoneyDetails ExpectedEarnings);
 public sealed record PayoutRecipient(string RecipientCode, string AccountName, string AccountNumberLast4);
