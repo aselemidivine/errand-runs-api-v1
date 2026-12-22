@@ -36,7 +36,8 @@ using Serilog;
 
 // Create the application builder and configure Serilog for structured logging.
 var builder = WebApplication.CreateBuilder(args);
-builder.Configuration.LoadLocalDotEnv(builder.Environment.ContentRootPath);
+if (!builder.Environment.IsEnvironment("Testing"))
+    builder.Configuration.LoadLocalDotEnv(builder.Environment.ContentRootPath);
 
 builder.Host.UseSerilog(
     (context, logger) =>
@@ -45,7 +46,10 @@ builder.Host.UseSerilog(
             .Enrich.FromLogContext()
             .WriteTo.Console());
 
-var databaseProvider = builder.Configuration["Database:Provider"] ?? "SqlServer";
+// Test hosts must never inherit a developer's local SQL/.env configuration.
+var databaseProvider = builder.Environment.IsEnvironment("Testing")
+    ? "InMemory"
+    : builder.Configuration["Database:Provider"] ?? "SqlServer";
 
 // Read JWT configuration and ensure a sufficiently strong signing key exists.
 var jwt = builder.Configuration.GetSection("Jwt");
@@ -64,7 +68,7 @@ if (databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
 {
     // This provider is only for local API exploration. It has no persistence,
     // does not run migrations, and must never be selected outside Development.
-    if (!builder.Environment.IsDevelopment())
+    if (!builder.Environment.IsDevelopment() && !builder.Environment.IsEnvironment("Testing"))
         throw new InvalidOperationException("The in-memory database is only allowed in Development.");
 
     builder.Services.AddDbContext<ErrandRunsDbContext>(options => options.UseInMemoryDatabase("ErrandRuns"));
@@ -139,7 +143,7 @@ if (paystackEnabled)
     builder.Services.AddScoped<IPaymentGateway, PaystackPaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, PaystackPayoutGateway>();
 }
-else if (builder.Environment.IsDevelopment())
+else if (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Testing"))
 {
     builder.Services.AddScoped<IPaymentGateway, DevelopmentPaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, DevelopmentPayoutGateway>();
@@ -152,7 +156,7 @@ else
 
 var termiiEnabled = builder.Configuration.GetValue<bool>("ExternalServices:Termii:Enabled");
 if (termiiEnabled) builder.Services.AddScoped<IPhoneOtpSender, TermiiPhoneOtpSender>();
-else if (builder.Environment.IsDevelopment()) builder.Services.AddScoped<IPhoneOtpSender, DevelopmentPhoneOtpSender>();
+else if (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Testing")) builder.Services.AddScoped<IPhoneOtpSender, DevelopmentPhoneOtpSender>();
 else builder.Services.AddScoped<IPhoneOtpSender, UnavailablePhoneOtpSender>();
 
 // Pricing and clock services are stateless, so they can be registered as singletons.
@@ -226,7 +230,11 @@ builder.Services
     });
 
 // Enable authorization policies and common API infrastructure.
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options =>
+{
+    foreach (var permission in AdminPermissions.All)
+        options.AddPolicy(permission, policy => policy.RequireClaim("permission", permission));
+});
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
@@ -390,7 +398,7 @@ app.UseExceptionHandler(
                         statusCode: status,
                         title: problem.Title,
                         detail: status == 500
-                            ? (app.Environment.IsDevelopment() ? error?.Message : null)
+                            ? (app.Environment.IsDevelopment() || app.Environment.IsEnvironment("Testing") ? error?.Message : null)
                             : problem.Detail,
                         extensions: new Dictionary<string, object?>
                         {
@@ -415,17 +423,18 @@ app.Use(
 // Configure the HTTP request middleware pipeline.
 // Local development uses the HTTP-only launch profile. Production should
 // terminate TLS at the host or reverse proxy and redirect HTTP requests.
-if (!app.Environment.IsDevelopment())
+if (!app.Environment.IsDevelopment() && !app.Environment.IsEnvironment("Testing"))
     app.UseHttpsRedirection();
 app.UseCors();
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
 
+AdminEndpoints.Map(app);
 app.MapHub<CommunicationsHub>("/hubs/communications");
 
 // Configure development-only features.
-if (app.Environment.IsDevelopment())
+if (app.Environment.IsDevelopment() || app.Environment.IsEnvironment("Testing"))
 {
     // Docker enables this development-only switch after SQL Server is healthy.
     // Production deployments should apply reviewed migrations through the release pipeline.
@@ -461,6 +470,12 @@ if (app.Environment.IsDevelopment())
 
             options.DocumentTitle = "ErrandRuns API documentation";
         });
+}
+
+if (!databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
+{
+    await using var roleScope = app.Services.CreateAsyncScope();
+    await AdminPermissions.SeedRoles(roleScope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
 }
 
 // Health endpoint used to determine whether the API process is alive.
@@ -1326,7 +1341,7 @@ runnerApi.MapPost("/payouts", async (RequestPayout request, HttpContext context,
 
 var runnerVerificationAdmin = app.MapGroup("/api/v1/admin/runner-verifications")
     .WithTags("Runner verification administration")
-    .RequireAuthorization(policy => policy.RequireRole("Admin"));
+    .RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.RunnerReview));
 
 runnerVerificationAdmin.MapGet("/", async (int? page, int? pageSize,
         RunnerVerificationService service, CancellationToken ct) =>
@@ -1335,20 +1350,44 @@ runnerVerificationAdmin.MapGet("/", async (int? page, int? pageSize,
     .Produces<PagedRunnerVerifications>();
 
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/review", async (Guid runnerId,
+        ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
         RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.BeginReview(runnerId, ct)))
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var result = await service.BeginReview(runnerId, ct);
+        AdminEndpoints.RecordAudit(db, Guid.Parse(principal.FindFirstValue("sub")!),
+            "runner.review.begin", "runner", runnerId.ToString("D"), "Runner verification moved to review.", http);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return Results.Ok(result);
+    })
     .WithSummary("Mark a verification as under review")
     .Produces<RunnerVerificationDetails>();
 
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/approve", async (Guid runnerId,
+        ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
         RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.Approve(runnerId, ct)))
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var result = await service.Approve(runnerId, ct);
+        AdminEndpoints.RecordAudit(db, Guid.Parse(principal.FindFirstValue("sub")!),
+            "runner.approve", "runner", runnerId.ToString("D"), "Runner verification approved.", http);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return Results.Ok(result);
+    })
     .WithSummary("Approve runner identity, vehicle, and background verification")
     .Produces<RunnerVerificationDetails>();
 
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/reject", async (Guid runnerId,
-        ReviewRunnerVerification request, RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.Reject(runnerId, request.Reason, ct)))
+        ReviewRunnerVerification request, ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
+        RunnerVerificationService service, CancellationToken ct) =>
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var result = await service.Reject(runnerId, request.Reason, ct);
+        AdminEndpoints.RecordAudit(db, Guid.Parse(principal.FindFirstValue("sub")!),
+            "runner.reject", "runner", runnerId.ToString("D"), $"Runner verification rejected: {request.Reason}", http);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return Results.Ok(result);
+    })
     .WithSummary("Reject runner verification with a reason")
     .Produces<RunnerVerificationDetails>();
 
@@ -1843,10 +1882,20 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
             context.Request.Headers.UserAgent.ToString(),context.Connection.RemoteIpAddress?.ToString()??"Unknown",clock.UtcNow,refreshExpiresAt);
         db.AccountSessions.Add(session);await db.SaveChangesAsync(ct);
 
-        // Create the claims that will be embedded in the JWT.
-        var claims =
-            new[]
-            {
+        // Carry all Identity roles and their IAM permission grants in the token.
+        // This permits a staff account to retain its Customer/Runner role while
+        // receiving a narrowly scoped administrative role.
+        var roleRows = await db.UserRoles.Where(link => link.UserId == account.Id)
+            .Join(db.Roles, link => link.RoleId, role => role.Id,
+                (link, role) => new { role.Id, role.Name }).ToListAsync(ct);
+        var roleNames = roleRows.Select(x => x.Name!).Distinct(StringComparer.Ordinal).ToArray();
+        var permissionValues = roleRows.Count == 0
+            ? []
+            : await db.RoleClaims.Where(claim => roleRows.Select(role => role.Id).Contains(claim.RoleId) &&
+                    claim.ClaimType == "permission")
+                .Select(claim => claim.ClaimValue!).Distinct().ToArrayAsync(ct);
+        var claims = new List<Claim>
+        {
                 new Claim(
                     JwtRegisteredClaimNames.Sub,
                     account.Id.ToString()),
@@ -1859,12 +1908,12 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
                     JwtRegisteredClaimNames.Email,
                     account.Email),
 
-                new Claim(
-                    "role",
-                    account.Role),
                 new Claim("sid",session.Id.ToString()),
                 new Claim(JwtRegisteredClaimNames.Jti,Guid.NewGuid().ToString())
-            };
+        };
+        claims.AddRange(roleNames.Select(role => new Claim("role", role)));
+        claims.AddRange(permissionValues.Where(value => value is not null)
+            .Select(value => new Claim("permission", value!)));
 
         // Create the JWT and sign it using the configured symmetric key.
         var token =

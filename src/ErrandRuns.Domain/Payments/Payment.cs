@@ -99,6 +99,17 @@ public sealed class Payment
         UpdatedAt = now;
     }
 
+    /// <summary>Records an externally confirmed refund. The provider refund reference is retained in the admin audit event.</summary>
+    public void MarkRefunded(string providerRefundReference, DateTimeOffset now)
+    {
+        if (Status != PaymentStatus.Confirmed)
+            throw new DomainException("Only a confirmed payment can be marked refunded.");
+        if (string.IsNullOrWhiteSpace(providerRefundReference) || providerRefundReference.Trim().Length > 160)
+            throw new DomainException("A valid provider refund reference is required.");
+        Status = PaymentStatus.Refunded;
+        UpdatedAt = now;
+    }
+
     private static string Required(string? value, string name, int maximum)
     {
         var normalized = value?.Trim() ?? string.Empty;

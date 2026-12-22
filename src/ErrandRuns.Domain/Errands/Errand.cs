@@ -391,6 +391,30 @@ public sealed class Errand
         Status = ErrandStatus.Cancelled;
     }
 
+    public void CancelByAdministrator()
+    {
+        if (Status is ErrandStatus.Completed or ErrandStatus.Cancelled or ErrandStatus.Failed)
+            throw new DomainException("A completed, cancelled, or failed errand cannot be cancelled again.");
+        Status = ErrandStatus.Cancelled;
+        CompletionCodeHash = null;
+    }
+
+    public ErrandStatus PlaceOnDisputeHold()
+    {
+        if (Status is ErrandStatus.Completed or ErrandStatus.Cancelled or ErrandStatus.Failed or ErrandStatus.Disputed)
+            throw new DomainException("This errand cannot be placed on dispute hold.");
+        var previous = Status;
+        Status = ErrandStatus.Disputed;
+        return previous;
+    }
+
+    public void ResolveDispute(ErrandStatus previousStatus, ErrandDisputeOutcome outcome)
+    {
+        if (Status != ErrandStatus.Disputed) throw new DomainException("Errand is not on dispute hold.");
+        Status = outcome == ErrandDisputeOutcome.CancelErrand ? ErrandStatus.Cancelled : previousStatus;
+        if (outcome == ErrandDisputeOutcome.CancelErrand) CompletionCodeHash = null;
+    }
+
     public void EnsureCanDeleteUnpaid()
     {
         if (Status is not (

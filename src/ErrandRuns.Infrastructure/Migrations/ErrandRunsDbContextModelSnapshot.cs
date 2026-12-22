@@ -215,6 +215,54 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.ToTable("Errands", "app");
                 });
 
+            modelBuilder.Entity("ErrandRuns.Domain.Errands.ErrandDispute", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("ErrandId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("OpenedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("OpenedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int?>("Outcome")
+                        .HasColumnType("int");
+
+                    b.Property<int>("PreviousErrandStatus")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<string>("Resolution")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<DateTimeOffset?>("ResolvedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid?>("ResolvedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ErrandId");
+
+                    b.HasIndex("Status", "OpenedAt");
+
+                    b.ToTable("ErrandDisputes", "support");
+                });
+
             modelBuilder.Entity("ErrandRuns.Domain.Payments.Payment", b =>
                 {
                     b.Property<Guid>("Id")
@@ -674,6 +722,51 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.ToTable("AccountSessions", "identity");
                 });
 
+            modelBuilder.Entity("ErrandRuns.Domain.Security.AdminAuditEvent", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<Guid>("ActorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("IpAddress")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTimeOffset>("OccurredAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("ResourceId")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<string>("ResourceType")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("nvarchar(80)");
+
+                    b.Property<string>("Summary")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ActorId", "OccurredAt");
+
+                    b.HasIndex("OccurredAt", "Id");
+
+                    b.ToTable("AdminAuditEvents", "administration");
+                });
+
             modelBuilder.Entity("ErrandRuns.Domain.Security.LoginChallenge", b =>
                 {
                     b.Property<Guid>("Id")
@@ -875,6 +968,11 @@ namespace ErrandRuns.Infrastructure.Migrations
 
                     b.Property<bool>("IsActive")
                         .HasColumnType("bit");
+
+                    b.Property<bool>("IsApproved")
+                        .ValueGeneratedNever()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
 
                     b.Property<decimal>("Latitude")
                         .HasPrecision(9, 6)
@@ -1483,6 +1581,15 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.Navigation("Items");
 
                     b.Navigation("Stops");
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Errands.ErrandDispute", b =>
+                {
+                    b.HasOne("ErrandRuns.Domain.Errands.Errand", null)
+                        .WithMany()
+                        .HasForeignKey("ErrandId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("ErrandRuns.Domain.Reviews.ErrandReview", b =>

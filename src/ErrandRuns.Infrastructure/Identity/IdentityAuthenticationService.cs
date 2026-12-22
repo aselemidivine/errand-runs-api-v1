@@ -386,7 +386,9 @@ public sealed class IdentityAuthenticationService(
     private async Task<AccountDetails> ToAccount(ApplicationUser user, CancellationToken ct)
     {
         var rolesForUser = await users.GetRolesAsync(user);
-        var role = rolesForUser.SingleOrDefault() ?? throw new InvalidOperationException("Account has no role.");
+        var role = rolesForUser.FirstOrDefault(value => value is "Customer" or "Runner" or "Vendor")
+            ?? rolesForUser.FirstOrDefault()
+            ?? throw new InvalidOperationException("Account has no role.");
         var runnerStatus = role == "Runner"
             ? await db.Runners.AsNoTracking().Where(r => r.UserId == user.Id).Select(r => (RunnerStatus?)r.Status).SingleOrDefaultAsync(ct)
             : null;

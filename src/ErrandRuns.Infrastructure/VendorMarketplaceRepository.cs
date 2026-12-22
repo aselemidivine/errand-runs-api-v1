@@ -7,8 +7,8 @@ public sealed class VendorMarketplaceRepository(ErrandRunsDbContext db) : IVendo
 {
     public Task<Vendor?> FindVendor(Guid id, CancellationToken ct) => db.Vendors.SingleOrDefaultAsync(x => x.Id == id, ct);
     public Task<Vendor?> FindForOwner(Guid ownerId, CancellationToken ct) => db.Vendors.SingleOrDefaultAsync(x => x.OwnerId == ownerId, ct);
-    public async Task<IReadOnlyList<Vendor>> ListVendors(VendorType? type, int skip, int take, CancellationToken ct) => await db.Vendors.AsNoTracking().Where(x => x.IsActive && (type == null || x.Type == type)).OrderBy(x => x.Name).Skip(skip).Take(take).ToListAsync(ct);
-    public Task<int> CountVendors(VendorType? type, CancellationToken ct) => db.Vendors.CountAsync(x => x.IsActive && (type == null || x.Type == type), ct);
+    public async Task<IReadOnlyList<Vendor>> ListVendors(VendorType? type, int skip, int take, CancellationToken ct) => await db.Vendors.AsNoTracking().Where(x => x.IsActive && x.IsApproved && (type == null || x.Type == type)).OrderBy(x => x.Name).Skip(skip).Take(take).ToListAsync(ct);
+    public Task<int> CountVendors(VendorType? type, CancellationToken ct) => db.Vendors.CountAsync(x => x.IsActive && x.IsApproved && (type == null || x.Type == type), ct);
     public Task<VendorProduct?> FindProduct(Guid id, CancellationToken ct) => db.VendorProducts.SingleOrDefaultAsync(x => x.Id == id, ct);
     public async Task<IReadOnlyList<VendorProduct>> ListProducts(Guid vendorId, bool publicOnly, int skip, int take, CancellationToken ct) => await db.VendorProducts.AsNoTracking().Where(x => x.VendorId == vendorId && (!publicOnly || x.IsAvailable)).OrderBy(x => x.Name).Skip(skip).Take(take).ToListAsync(ct);
     public Task<int> CountProducts(Guid vendorId, bool publicOnly, CancellationToken ct) => db.VendorProducts.CountAsync(x => x.VendorId == vendorId && (!publicOnly || x.IsAvailable), ct);

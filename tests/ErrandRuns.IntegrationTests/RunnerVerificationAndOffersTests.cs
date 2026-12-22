@@ -18,7 +18,7 @@ public sealed class RunnerVerificationAndOffersTests : IClassFixture<WebApplicat
     public RunnerVerificationAndOffersTests(WebApplicationFactory<Program> factory) =>
         app = factory.WithWebHostBuilder(builder =>
         {
-            builder.UseEnvironment("Development");
+            builder.UseEnvironment("Testing");
             builder.ConfigureAppConfiguration((_, configuration) =>
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>
                 {
