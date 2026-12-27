@@ -28,6 +28,10 @@ public static class LocalDotEnvConfiguration
         Apply(configuration, values, "ExternalServices:Paystack:WebhookSecret", "PAYSTACK_WEBHOOK_SECRET");
         Apply(configuration, values, "ExternalServices:Paystack:BaseUrl", "PAYSTACK_BASE_URL");
         Apply(configuration, values, "ExternalServices:Paystack:CallbackUrl", "PAYSTACK_CALLBACK_URL");
+        Apply(configuration, values, "ExternalServices:SendGrid:Enabled", "SENDGRID_ENABLED");
+        Apply(configuration, values, "ExternalServices:SendGrid:ApiKey", "SENDGRID_API_KEY");
+        Apply(configuration, values, "ExternalServices:SendGrid:FromEmail", "SENDGRID_FROM_EMAIL");
+        Apply(configuration, values, "ExternalServices:SendGrid:FromName", "SENDGRID_FROM_NAME");
         Apply(configuration, values, "MobileApp:PaymentRedirectUrl", "MOBILE_APP_PAYMENT_REDIRECT_URL");
         // Remove this value when the automatic test verification is no longer needed.
         Apply(configuration, values, "Testing:AutoVerifyRunnerEmail", "TEST_AUTO_VERIFY_RUNNER_EMAIL");

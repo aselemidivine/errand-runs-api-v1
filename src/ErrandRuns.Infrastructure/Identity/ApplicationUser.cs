@@ -26,7 +26,14 @@ public sealed class ApplicationUser : IdentityUser<Guid>
     public string? ProfilePictureContentType { get; private set; }
     public DateTimeOffset? ProfilePictureUpdatedAt { get; private set; }
     public bool SmsTwoFactorEnabled { get; private set; }
+    public bool IsDisabled { get; private set; }
+    public DateTimeOffset? LastDisabledAt { get; private set; }
     public DateTimeOffset? PasswordChangedAt { get; private set; }
+    public void SetDisabled(bool disabled, DateTimeOffset now)
+    {
+        IsDisabled = disabled;
+        if (disabled) LastDisabledAt = now;
+    }
     public void SetSmsTwoFactor(bool enabled)=>SmsTwoFactorEnabled=enabled;
     public void RecordPasswordChanged(DateTimeOffset now)=>PasswordChangedAt=now;
 

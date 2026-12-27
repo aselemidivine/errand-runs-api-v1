@@ -193,6 +193,8 @@ public sealed class Errand
     public Guid Id { get; private set; }
     public Guid CustomerId { get; private set; }
     public Guid? RunnerId { get; private set; }
+    public bool RequiresManualAssignment { get; private set; }
+    public void RequireManualAssignment() => RequiresManualAssignment = true;
     public string Title { get; private set; }
     public ErrandCategory Category { get; private set; }
     public ErrandStatus Status { get; private set; }
@@ -266,6 +268,10 @@ public sealed class Errand
 
     public void BeginMatching() =>
         Transition(ErrandStatus.SearchingForRunner);
+
+    public static bool IsAcceptedRunnerWork(ErrandStatus status) => status is ErrandStatus.RunnerAccepted or
+        ErrandStatus.RunnerEnRoute or ErrandStatus.AtStop or ErrandStatus.TaskInProgress or
+        ErrandStatus.Delivering or ErrandStatus.AwaitingConfirmation;
 
     public void AssignRunner(Guid runnerId)
     {

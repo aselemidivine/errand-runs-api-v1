@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ErrandRuns.Domain.Common;
 using ErrandRuns.Domain.Errands;
 using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Security;
@@ -15,11 +16,16 @@ public static class AdminEndpoints
     public static void RecordAudit(ErrandRunsDbContext db, Guid actor, string action,
         string resourceType, string resourceId, string summary, HttpContext http) =>
         db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, action, resourceType,
-            resourceId, summary, http.Connection.RemoteIpAddress?.ToString(), DateTimeOffset.UtcNow));
+            resourceId, summary, ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), DateTimeOffset.UtcNow));
 
     public static void Map(WebApplication app)
     {
         var api = app.MapGroup("/api/v1/admin").WithTags("Admin dashboard");
+        AdminManagementEndpoints.Map(api);
+        AdminNotificationEndpoints.Map(api);
+        AdminCommunicationEndpoints.Map(api);
+        AdminErrandDispatchEndpoints.Map(api);
+        VendorVerificationEndpoints.MapAdmin(api);
 
         api.MapGet("/overview", async (ErrandRunsDbContext db, CancellationToken ct) =>
         {
@@ -63,19 +69,22 @@ public static class AdminEndpoints
                     .Any(link => link.UserId == user.Id && link.Name == role));
             var p = Math.Max(1, page ?? 1); var size = Math.Clamp(pageSize ?? 20, 1, 100);
             var total = await query.CountAsync(ct);
-            var users = await query.OrderBy(x => x.DisplayName).Skip((p - 1) * size).Take(size)
+            var users = await query.OrderBy(x => x.DisplayName).ThenBy(x => x.Id)
+                .Skip((int)Math.Min((long)(p - 1) * size, int.MaxValue)).Take(size)
                 .Select(x => new { x.Id, x.DisplayName, x.Email, x.PhoneNumber, x.EmailConfirmed,
                     x.PhoneNumberConfirmed, x.Bio, x.ProfilePictureUpdatedAt, x.TwoFactorEnabled,
-                    x.SmsTwoFactorEnabled, x.PasswordChangedAt })
+                    x.SmsTwoFactorEnabled, x.PasswordChangedAt, x.IsDisabled })
                 .ToListAsync(ct);
             var ids = users.Select(x => x.Id).ToArray();
+            var specialties = await AdminManagementEndpoints.LoadSpecialties(db, ids, ct);
             var roles = await db.UserRoles.Where(x => ids.Contains(x.UserId))
                 .Join(db.Roles, link => link.RoleId, identityRole => identityRole.Id,
                     (link, identityRole) => new { link.UserId, Role = identityRole.Name! }).ToListAsync(ct);
             var items = users.Select(user => new AdminUserDetails(user.Id, user.DisplayName, user.Email,
                 user.PhoneNumber, user.Bio, user.ProfilePictureUpdatedAt, user.EmailConfirmed,
                 user.PhoneNumberConfirmed, user.TwoFactorEnabled, user.SmsTwoFactorEnabled, user.PasswordChangedAt,
-                roles.Where(x => x.UserId == user.Id).Select(x => x.Role).ToArray())).ToArray();
+                roles.Where(x => x.UserId == user.Id).Select(x => x.Role).ToArray(),
+                AdminManagementEndpoints.ProfilePictureUrl(user.Id), user.IsDisabled, specialties[user.Id].ToArray())).ToArray();
             return Results.Ok(new AdminPage<AdminUserDetails>(items, p, size, total));
         }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.UsersRead));
 
@@ -103,10 +112,11 @@ public static class AdminEndpoints
             if (errand.RunnerId is Guid runnerId)
                 runner = await db.Users.AsNoTracking().Where(x => x.Id == runnerId)
                     .Select(x => new AdminParticipant(x.Id, x.DisplayName, x.Email, x.PhoneNumber)).SingleOrDefaultAsync(ct);
-            var payment = await db.Payments.AsNoTracking().Where(x => x.ErrandId == errandId)
-                .OrderByDescending(x => x.CreatedAt)
-                .Select(x => new AdminPayment(x.Id, x.Status, x.Amount.Amount, x.Amount.Currency,
-                    x.Provider, x.ProviderReference, x.CreatedAt, x.UpdatedAt)).FirstOrDefaultAsync(ct);
+            var latestPayment = await db.Payments.AsNoTracking().Where(x => x.ErrandId == errandId)
+                .OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(ct);
+            var payment = latestPayment is null ? null : new AdminPayment(latestPayment.Id, latestPayment.Status,
+                latestPayment.Amount.Amount, latestPayment.Amount.Currency, latestPayment.Provider,
+                latestPayment.ProviderReference, latestPayment.CreatedAt, latestPayment.UpdatedAt);
             var result = new AdminErrandDetail(errand.Id, errand.Title, errand.Category, errand.Status,
                 errand.CreatedAt, errand.ScheduledFor, errand.CustomerId, customer, errand.RunnerId, runner,
                 errand.Currency, errand.MerchandiseEstimate, errand.ServiceFee,
@@ -118,7 +128,8 @@ public static class AdminEndpoints
         }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.ErrandsRead));
 
         api.MapPost("/errands/{errandId:guid}/cancel", async (Guid errandId, AdminCancelRequest request,
-            ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db, CancellationToken ct) =>
+            ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
+            ErrandRuns.Application.IErrandRepository errands, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Trim().Length > 500)
                 throw new ArgumentException("A cancellation reason of 1 to 500 characters is required.", nameof(request.Reason));
@@ -131,10 +142,11 @@ public static class AdminEndpoints
                 throw new ErrandRuns.Domain.Common.DomainException(
                     "A confirmed payment must be refunded through the payment provider before cancellation. Provide PaymentDisposition=ManualRefundCompleted and the provider refund reference after completing the refund.");
             var before = errand.Status;
+            var workStatus = before == ErrandStatus.Disputed ? await errands.StatusBeforeDispute(errandId, ct) : before;
             var now = DateTimeOffset.UtcNow;
             errand.CancelByAdministrator();
             foreach (var payment in confirmedPayments) payment.MarkRefunded(request.RefundReference!, now);
-            if (errand.RunnerId is Guid runnerId)
+            if (errand.RunnerId is Guid runnerId && workStatus is { } status && Errand.IsAcceptedRunnerWork(status))
             {
                 var runner = await db.Runners.SingleOrDefaultAsync(x => x.UserId == runnerId, ct);
                 if (runner?.Status == RunnerStatus.Busy) runner.ReleaseAssignment();
@@ -142,23 +154,12 @@ public static class AdminEndpoints
             var actor = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub")!);
             db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, "errand.cancel", "errand",
                 errandId.ToString("D"), $"{before} -> Cancelled. Reason: {request.Reason.Trim()}; refund: {request.RefundReference ?? "not applicable"}",
-                http.Connection.RemoteIpAddress?.ToString(), now));
+                ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), now));
             await db.SaveChangesAsync(ct);
             return Results.Ok(new AdminErrand(errand.Id, errand.Title, errand.Category, errand.Status,
                 errand.CustomerId, errand.RunnerId, errand.CreatedAt, errand.ScheduledFor,
                 errand.Currency, errand.MerchandiseEstimate + errand.ServiceFee, errand.Stops.Count));
         }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.ErrandsCancel));
-
-        api.MapGet("/vendors/pending", async (int? page, int? pageSize, ErrandRunsDbContext db, CancellationToken ct) =>
-        {
-            var p = Math.Max(1, page ?? 1); var size = Math.Clamp(pageSize ?? 20, 1, 100);
-            var query = db.Vendors.AsNoTracking().Where(x => !x.IsApproved);
-            var total = await query.CountAsync(ct);
-            var values = await query.OrderBy(x => x.CreatedAt).Skip((p - 1) * size).Take(size)
-                .Select(x => new AdminVendor(x.Id, x.OwnerId, x.Name, x.Type, x.Address, x.IsActive, x.IsApproved, x.CreatedAt))
-                .ToListAsync(ct);
-            return Results.Ok(new AdminPage<AdminVendor>(values, p, size, total));
-        }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.VendorReview));
 
         api.MapPost("/vendors/{vendorId:guid}/review", async (Guid vendorId, AdminVendorReview request,
             ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db, CancellationToken ct) =>
@@ -169,14 +170,19 @@ public static class AdminEndpoints
                 throw new ArgumentException("A review reason of 1 to 500 characters is required.", nameof(request.Reason));
             var vendor = await db.Vendors.SingleOrDefaultAsync(x => x.Id == vendorId, ct)
                 ?? throw new KeyNotFoundException("Vendor was not found.");
+            var verification = await db.VendorVerifications.SingleOrDefaultAsync(x => x.VendorId == vendorId, ct)
+                ?? throw new DomainException("The vendor must submit verification details before review.");
+            if (request.SubmissionId == Guid.Empty)
+                throw new ArgumentException("The verification submission ID is required.", nameof(request.SubmissionId));
             var approved = request.Decision == "approve";
-            vendor.Review(approved, DateTimeOffset.UtcNow);
+            var now = DateTimeOffset.UtcNow;
+            verification.Review(request.SubmissionId, approved, request.Reason.Trim(), now);
+            vendor.Review(approved, now);
             var actor = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub")!);
             db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, $"vendor.{request.Decision}", "vendor",
-                vendorId.ToString("D"), request.Reason.Trim(), http.Connection.RemoteIpAddress?.ToString(), DateTimeOffset.UtcNow));
-            await db.SaveChangesAsync(ct);
-            return Results.Ok(new AdminVendor(vendor.Id, vendor.OwnerId, vendor.Name, vendor.Type,
-                vendor.Address, vendor.IsActive, vendor.IsApproved, vendor.CreatedAt));
+                vendorId.ToString("D"), request.Reason.Trim(), ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), DateTimeOffset.UtcNow));
+            await VendorVerificationEndpoints.Save(db, ct);
+            return Results.Ok(AdminManagementEndpoints.DescribeVendor(vendor));
         }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.VendorReview));
 
         api.MapPost("/errands/{errandId:guid}/disputes", async (Guid errandId, AdminOpenDispute request,
@@ -190,7 +196,7 @@ public static class AdminEndpoints
             var dispute = new ErrandDispute(Guid.NewGuid(), errandId, actor, previousStatus, request.Reason, now);
             db.ErrandDisputes.Add(dispute);
             db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, "dispute.open", "dispute",
-                dispute.Id.ToString("D"), request.Reason, http.Connection.RemoteIpAddress?.ToString(), now));
+                dispute.Id.ToString("D"), request.Reason, ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), now));
             await db.SaveChangesAsync(ct);
             return Results.Created($"/api/v1/admin/disputes/{dispute.Id:D}",
                 new AdminDisputeCase(dispute.Id, errandId, dispute.Status, dispute.Reason,
@@ -233,13 +239,17 @@ public static class AdminEndpoints
             dispute.Resolve(actor, request.Outcome, request.Resolution, now);
             errand.ResolveDispute(dispute.PreviousErrandStatus, request.Outcome);
             foreach (var payment in confirmedPayments) payment.MarkRefunded(request.RefundReference!, now);
-            if (request.Outcome == ErrandDisputeOutcome.CancelErrand && errand.RunnerId is Guid assignedRunner)
+            if (errand.RunnerId is Guid assignedRunner)
             {
                 var runner = await db.Runners.SingleOrDefaultAsync(x => x.UserId == assignedRunner, ct);
-                if (runner?.Status == RunnerStatus.Busy) runner.ReleaseAssignment();
+                if (request.Outcome == ErrandDisputeOutcome.CancelErrand &&
+                    Errand.IsAcceptedRunnerWork(dispute.PreviousErrandStatus) && runner?.Status == RunnerStatus.Busy)
+                    runner.ReleaseAssignment();
+                if (errand.Status == ErrandStatus.RunnerAssigned && runner?.Status != RunnerStatus.Available)
+                    errand.Decline(assignedRunner);
             }
             db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, "dispute.resolve", "dispute",
-                disputeId.ToString("D"), $"{request.Outcome}: {request.Resolution.Trim()}; refund: {request.RefundReference ?? "not applicable"}", http.Connection.RemoteIpAddress?.ToString(), now));
+                disputeId.ToString("D"), $"{request.Outcome}: {request.Resolution.Trim()}; refund: {request.RefundReference ?? "not applicable"}", ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), now));
             await db.SaveChangesAsync(ct);
             return Results.Ok(new AdminDisputeCase(dispute.Id, dispute.ErrandId, dispute.Status,
                 dispute.Reason, dispute.PreviousErrandStatus, dispute.Outcome, dispute.Resolution,
@@ -298,7 +308,7 @@ public static class AdminEndpoints
                 x.RevokedAt == null && x.ExpiresAt > now).ToListAsync(ct);
             foreach (var session in activeSessions) session.Revoke(now);
             db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, "staff.roles.update", "user",
-                userId.ToString("D"), $"Staff roles changed to: {string.Join(",", wanted)}; revoked sessions: {activeSessions.Count}", http.Connection.RemoteIpAddress?.ToString(), now));
+                userId.ToString("D"), $"Staff roles changed to: {string.Join(",", wanted)}; revoked sessions: {activeSessions.Count}", ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), now));
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
             return Results.Ok(new AdminStaffMember(user.Id, user.DisplayName, user.Email,
@@ -336,7 +346,7 @@ public static class AdminEndpoints
             var actor = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub")!);
             db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), actor, "staff.sessions.revoke", "user",
                 userId.ToString("D"), $"Revoked {sessions.Count} active staff sessions.",
-                http.Connection.RemoteIpAddress?.ToString(), now));
+                ClientIpAddressResolver.Format(http.Connection.RemoteIpAddress), now));
             await db.SaveChangesAsync(ct);
             return Results.Ok(new { userId, revokedSessions = sessions.Count, revokedAt = now });
         }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.SecurityRead)
@@ -349,7 +359,10 @@ public static class AdminEndpoints
             var items = await query.OrderByDescending(x => x.OccurredAt).Skip((p - 1) * size).Take(size)
                 .Select(x => new AdminAuditRecord(x.Id, x.ActorId, x.Action, x.ResourceType,
                     x.ResourceId, x.Summary, x.IpAddress, x.OccurredAt)).ToListAsync(ct);
-            return Results.Ok(new AdminPage<AdminAuditRecord>(items, p, size, total));
+            return Results.Ok(new AdminPage<AdminAuditRecord>(items.Select(item => item with
+            {
+                IpAddress = ClientIpAddressResolver.FormatStored(item.IpAddress)
+            }).ToArray(), p, size, total));
         }).RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.AuditRead));
     }
 }
@@ -362,7 +375,8 @@ public sealed record AdminOverview(int TotalUsers, int TotalRunners, int Availab
 public sealed record AdminUserDetails(Guid Id, string DisplayName, string? Email, string? PhoneNumber,
     string? Bio, DateTimeOffset? ProfilePictureUpdatedAt, bool EmailConfirmed, bool PhoneNumberConfirmed,
     bool AuthenticatorMfaEnabled, bool SmsMfaEnabled,
-    DateTimeOffset? PasswordChangedAt, IReadOnlyList<string> Roles);
+    DateTimeOffset? PasswordChangedAt, IReadOnlyList<string> Roles, string ProfilePictureUrl, bool IsDisabled,
+    IReadOnlyList<RunnerSpecialty> Specialties);
 public sealed record AdminErrand(Guid Id, string Title, ErrandCategory Category, ErrandStatus Status,
     Guid CustomerId, Guid? RunnerId, DateTimeOffset CreatedAt, DateTimeOffset? ScheduledFor,
     string Currency, decimal TotalEstimate, int StopCount);
@@ -378,8 +392,9 @@ public sealed record AdminErrandDetail(Guid Id, string Title, ErrandCategory Cat
     IReadOnlyList<AdminStop> Stops, IReadOnlyList<AdminErrandItem> Items, AdminPayment? Payment);
 public sealed record AdminCancelRequest(string Reason, string? PaymentDisposition = null, string? RefundReference = null);
 public sealed record AdminVendor(Guid Id, Guid OwnerId, string Name, VendorType Type, string Address,
-    bool IsActive, bool IsApproved, DateTimeOffset CreatedAt);
-public sealed record AdminVendorReview(string Decision, string Reason);
+    bool IsActive, bool IsApproved, DateTimeOffset CreatedAt, decimal Latitude, decimal Longitude,
+    string? LogoUrl, string? BannerUrl);
+public sealed record AdminVendorReview(string Decision, string Reason, Guid SubmissionId);
 public sealed record AdminOpenDispute(string Reason);
 public sealed record AdminDisputeResolution(ErrandDisputeOutcome Outcome, string Resolution,
     string? PaymentDisposition = null, string? RefundReference = null);

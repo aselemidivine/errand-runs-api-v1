@@ -113,7 +113,8 @@ builder.Services.AddScoped<ICommunicationRepository, CommunicationRepository>();
 builder.Services.AddScoped<IReviewRepository, ReviewRepository>();
 builder.Services.AddScoped<IVendorMarketplaceRepository, VendorMarketplaceRepository>();
 builder.Services.AddScoped<IMarketplaceEngagementRepository, MarketplaceEngagementRepository>();
-builder.Services.AddScoped<IAuthenticationService, IdentityAuthenticationService>();
+builder.Services.AddScoped<IdentityAuthenticationService>();
+builder.Services.AddScoped<IAuthenticationService>(services => services.GetRequiredService<IdentityAuthenticationService>());
 builder.Services.AddSingleton<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
 builder.Services.AddScoped<ErrandService>();
 builder.Services.AddScoped<RunnerService>();
@@ -196,28 +197,25 @@ builder.Services
             // Allow a small amount of clock difference between systems.
             ClockSkew = TimeSpan.FromSeconds(30)
         };
-        options.Events=new JwtBearerEvents
-        {
-            OnTokenValidated=async context=>
-            {
-                var sid=context.Principal?.FindFirstValue("sid");
-                if(!Guid.TryParse(sid,out var sessionId)){context.Fail("Session claim is missing.");return;}
-                var db=context.HttpContext.RequestServices.GetRequiredService<ErrandRunsDbContext>();
-                var active=await db.AccountSessions.AsNoTracking().AnyAsync(x=>x.Id==sessionId&&x.RevokedAt==null&&x.ExpiresAt>DateTimeOffset.UtcNow,context.HttpContext.RequestAborted);
-                if(!active)context.Fail("Session is expired or revoked.");
-            }
-        };
         options.Events = new JwtBearerEvents
         {
             OnTokenValidated = async context =>
             {
                 var subject = context.Principal?.FindFirstValue(JwtRegisteredClaimNames.Sub);
-                if (!Guid.TryParse(subject, out var userId) ||
-                    !await context.HttpContext.RequestServices
-                        .GetRequiredService<ErrandRunsDbContext>()
-                        .Users.AnyAsync(user => user.Id == userId,
-                            context.HttpContext.RequestAborted))
-                    context.Fail("Account no longer exists.");
+                var session = context.Principal?.FindFirstValue("sid");
+                if (!Guid.TryParse(subject, out var userId) || !Guid.TryParse(session, out var sessionId))
+                {
+                    context.Fail("Account or session claim is missing.");
+                    return;
+                }
+
+                var db = context.HttpContext.RequestServices.GetRequiredService<ErrandRunsDbContext>();
+                var now = DateTimeOffset.UtcNow;
+                var active = await db.AccountSessions.AnyAsync(x => x.Id == sessionId && x.UserId == userId &&
+                    x.RevokedAt == null && x.ExpiresAt > now && db.Users.Any(user => user.Id == userId && !user.IsDisabled &&
+                        (user.LastDisabledAt == null || x.CreatedAt > user.LastDisabledAt)),
+                    context.HttpContext.RequestAborted);
+                if (!active) context.Fail("Account or session is inactive.");
             },
             OnMessageReceived = context =>
             {
@@ -318,6 +316,22 @@ builder.Services.AddRateLimiter(
                 limiter.Window = TimeSpan.FromMinutes(1);
                 limiter.QueueLimit = 0;
             });
+
+        // Dashboard page and thumbnail requests each validate the caller's session.
+        // Keep those authenticated reads out of the shared sign-in and mutation budget.
+        options.AddPolicy("account-read", context =>
+        {
+            var subject = context.User.FindFirstValue(JwtRegisteredClaimNames.Sub);
+            var key = subject is null
+                ? $"ip:{context.Connection.RemoteIpAddress}"
+                : $"user:{subject}";
+            return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = subject is null ? 10 : 600,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+        });
 
         options.AddPolicy(
             "location-search",
@@ -678,11 +692,12 @@ auth.MapPost("/login/2fa",async(VerifyLoginTwoFactor request,HttpContext context
     var challenge=await db.LoginChallenges.SingleOrDefaultAsync(x=>x.Id==request.ChallengeId,ct)??throw new UnauthorizedAccessException("Login challenge is invalid.");
     if(!challenge.CanUse(clock.UtcNow))throw new UnauthorizedAccessException("Login challenge is expired or locked.");
     var user=await users.FindByIdAsync(challenge.UserId.ToString())??throw new UnauthorizedAccessException();
+    if (user.IsDisabled || challenge.CreatedAt <= user.LastDisabledAt) return Results.Unauthorized();
     var valid=challenge.Method=="authenticator"?await users.VerifyTwoFactorTokenAsync(user,TokenOptions.DefaultAuthenticatorProvider,request.Code):SecurityCode.Verify(configuration,challenge.Id,request.Code,challenge.CodeHash);
     if(!valid){challenge.Fail();await db.SaveChangesAsync(ct);throw new UnauthorizedAccessException("Two-factor code is incorrect.");}
     challenge.Use(clock.UtcNow);await db.SaveChangesAsync(ct);var account=await accounts.GetAccount(user.Id,ct)??throw new UnauthorizedAccessException();
     await notifications.Publish(account.Id,NotificationType.System,"New sign-in",$"You just logged into your ErrandRuns account from {LoginDeviceName(context)} after two-factor verification.",null,ct);
-    return Results.Ok(await tokens.Issue(account,context,ct));
+    return Results.Ok(await tokens.Issue(account, context, ct, challenge.CreatedAt));
 }).WithSummary("Complete a password login with SMS or authenticator code").Produces<AuthenticationResponse>().ProducesProblem(StatusCodes.Status401Unauthorized).AllowAnonymous();
 
 auth.MapGet("/security",async(ICurrentUser current,UserManager<ApplicationUser> users,CancellationToken ct)=>
@@ -734,7 +749,12 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
     .AllowAnonymous();
 
-auth.MapPost("/refresh",async(RefreshAccessToken request,HttpContext context,JwtTokenIssuer tokens,IAuthenticationService accounts,CancellationToken ct)=>Results.Ok(await tokens.Refresh(request.RefreshToken,context,accounts,ct)))
+auth.MapPost("/refresh", async (RefreshAccessToken request, HttpContext context, JwtTokenIssuer tokens,
+    IAuthenticationService accounts, CancellationToken ct) =>
+{
+    try { return Results.Ok(await tokens.Refresh(request.RefreshToken, context, accounts, ct)); }
+    catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
+})
     .WithSummary("Rotate a refresh token and issue a new device session")
     .WithDescription("Refresh tokens are single-use, stored only as SHA-256 hashes, and rotated on every call.")
     .Produces<AuthenticationResponse>().ProducesProblem(StatusCodes.Status401Unauthorized).AllowAnonymous();
@@ -743,8 +763,12 @@ auth.MapGet("/sessions",async(ICurrentUser current,HttpContext context,ErrandRun
 {
     Guid.TryParse(context.User.FindFirstValue("sid"),out var currentSession);
     var values=await db.AccountSessions.AsNoTracking().Where(x=>x.UserId==current.UserId&&x.RevokedAt==null&&x.ExpiresAt>DateTimeOffset.UtcNow).OrderByDescending(x=>x.LastSeenAt).Select(x=>new SessionDetails(x.Id,x.DeviceName,x.Platform,x.IpAddress,x.CreatedAt,x.LastSeenAt,x.ExpiresAt,x.Id==currentSession)).ToListAsync(ct);
-    return Results.Ok(values);
-}).WithSummary("List active account sessions and devices").Produces<IReadOnlyList<SessionDetails>>().RequireAuthorization();
+    return Results.Ok(values.Select(value => value with
+    {
+        IpAddress = ClientIpAddressResolver.FormatStored(value.IpAddress) ?? "Unknown"
+    }));
+}).WithSummary("List active account sessions and devices").Produces<IReadOnlyList<SessionDetails>>()
+    .RequireRateLimiting("account-read").RequireAuthorization();
 
 auth.MapDelete("/sessions/{sessionId:guid}",async(Guid sessionId,ICurrentUser current,HttpContext context,ErrandRunsDbContext db,IClock clock,CancellationToken ct)=>
 {
@@ -778,6 +802,7 @@ auth.MapGet(
     .Produces<AccountDetails>()
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .ProducesProblem(StatusCodes.Status404NotFound)
+    .RequireRateLimiting("account-read")
     .RequireAuthorization();
 
 // Update the shared customer or runner account profile.
@@ -1258,7 +1283,7 @@ runnerApi.MapPost("/offers/{id:guid}/decline", async (Guid id,
         return Results.NoContent();
     })
     .WithSummary("Dismiss an available errand for the current runner")
-    .WithDescription("The decision is persisted per runner and does not remove the offer for other runners.")
+    .WithDescription("The decision is persisted for this runner and errand. Matching can offer the errand to other runners.")
     .Produces(StatusCodes.Status204NoContent)
     .ProducesProblem(StatusCodes.Status404NotFound)
     .ProducesProblem(StatusCodes.Status409Conflict);
@@ -1280,7 +1305,7 @@ runnerApi.MapPost("/jobs/{id:guid}/accept", async (Guid id, ErrandService servic
 
 runnerApi.MapPost("/jobs/{id:guid}/decline", async (Guid id, ErrandService service, CancellationToken ct) =>
         Results.Ok(await service.Decline(id, ct)))
-    .WithSummary("Decline an assigned job and return online")
+    .WithSummary("Decline a pending assignment and keep the runner available")
     .Produces<ErrandSummary>();
 
 runnerApi.MapPost("/jobs/{id:guid}/start-journey", async (Guid id, ErrandService service, CancellationToken ct) =>
@@ -1344,10 +1369,27 @@ var runnerVerificationAdmin = app.MapGroup("/api/v1/admin/runner-verifications")
     .RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.RunnerReview));
 
 runnerVerificationAdmin.MapGet("/", async (int? page, int? pageSize,
-        RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.Pending(page ?? 1, pageSize ?? 20, ct)))
+    RunnerVerificationService service, CancellationToken ct) =>
+    {
+        var pending = await service.Pending(page ?? 1, pageSize ?? 20, ct);
+        return Results.Ok(pending with { Items = pending.Items.Select(item => item with
+        {
+            IdentityDocumentUrl = item.HasIdentityDocument ? $"/api/v1/admin/runner-verifications/{item.RunnerId:D}/documents/identity" : null,
+            OwnershipDocumentUrl = item.HasOwnershipDocument ? $"/api/v1/admin/runner-verifications/{item.RunnerId:D}/documents/ownership" : null
+        }).ToArray() });
+    })
     .WithSummary("List submitted runner verifications")
     .Produces<PagedRunnerVerifications>();
+
+runnerVerificationAdmin.MapGet("/{runnerId:guid}/documents/{kind}", async (Guid runnerId, string kind,
+    HttpContext http, RunnerVerificationService service, CancellationToken ct) =>
+{
+    if (kind is not ("identity" or "ownership")) return Results.NotFound();
+    var document = await service.ReadDocument(runnerId, kind == "identity", ct);
+    if (document is null) return Results.NotFound();
+    http.Response.Headers.CacheControl = "private, no-store";
+    return Results.File(document.Data, document.ContentType);
+}).WithSummary("Read a private verification document");
 
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/review", async (Guid runnerId,
         ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
@@ -1472,6 +1514,7 @@ marketplace.MapDelete("/wishlist/{productId:guid}",async(Guid productId,Marketpl
 
 var vendorDashboard=app.MapGroup("/api/v1/vendors/me").WithTags("Vendor dashboard")
     .RequireAuthorization(policy=>policy.RequireRole("Vendor"));
+VendorVerificationEndpoints.MapVendor(vendorDashboard);
 vendorDashboard.MapDelete("/account",async([FromBody] DeleteAccountRequest request,ICurrentUser current,IAuthenticationService accounts,CancellationToken ct)=>
     {await accounts.DeleteAccount(current.UserId,request,ct);return Results.NoContent();})
     .WithSummary("Delete the signed-in vendor account")
@@ -1530,7 +1573,7 @@ customerRunnerDiscovery.MapGet("/nearby", async (decimal latitude, decimal longi
         Results.Ok(await service.Nearby(latitude, longitude, radiusKm ?? 15m,
             specialties, page ?? 1, pageSize ?? 20, ct)))
     .WithSummary("List verified online runners near a customer")
-    .WithDescription("Uses a database bounding-box prefilter and exact Haversine distance. Repeat the specialties query parameter to match any selected specialty. Only runner locations updated in the last five minutes are included; exact coordinates are not disclosed.")
+    .WithDescription("Uses distance and locations updated in the last 15 minutes. Repeat the specialties query parameter to match any selected specialty. Exact coordinates are not disclosed.")
     .Produces<PagedNearbyRunners>()
     .ProducesProblem(StatusCodes.Status400BadRequest);
 
@@ -1771,8 +1814,8 @@ errands.MapPost(
     .WithTags("Errands")
     .WithSummary("Match an errand to a runner")
     .WithDescription(
-        "Finds an available runner and assigns them to the customer-owned " +
-        "errand. The errand must already have confirmed payment.")
+        "Offers a paid errand to an available runner who has not declined it. " +
+        "The runner stays available until they accept.")
     .Produces<ErrandSummary>()
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -1862,8 +1905,15 @@ app.Run();
 /// </summary>
 public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbContext db,IClock clock)
 {
-    public async Task<AuthenticationResponse> Issue(AccountDetails account,HttpContext context,CancellationToken ct=default)
+    public async Task<AuthenticationResponse> Issue(AccountDetails account, HttpContext context,
+        CancellationToken ct = default, DateTimeOffset? authorizedAt = null)
     {
+        var issuedAt = clock.UtcNow;
+        var verifiedAt = authorizedAt ?? issuedAt;
+        if (!await db.Users.AnyAsync(user => user.Id == account.Id && !user.IsDisabled &&
+                (user.LastDisabledAt == null || verifiedAt > user.LastDisabledAt), ct))
+            throw new UnauthorizedAccessException("Account is inactive.");
+
         // Read JWT configuration values.
         var jwt = configuration.GetSection("Jwt");
 
@@ -1879,7 +1929,7 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
         var refreshToken=WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(48));
         var session=new AccountSession(Guid.NewGuid(),account.Id,Hash(refreshToken),
             context.Request.Headers["X-Device-Name"].ToString(),context.Request.Headers["X-Device-Platform"].ToString(),
-            context.Request.Headers.UserAgent.ToString(),context.Connection.RemoteIpAddress?.ToString()??"Unknown",clock.UtcNow,refreshExpiresAt);
+            context.Request.Headers.UserAgent.ToString(),ClientIpAddressResolver.Format(context.Connection.RemoteIpAddress)??"Unknown",issuedAt,refreshExpiresAt);
         db.AccountSessions.Add(session);await db.SaveChangesAsync(ct);
 
         // Carry all Identity roles and their IAM permission grants in the token.
@@ -1944,8 +1994,11 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
         var session=await db.AccountSessions.SingleOrDefaultAsync(x=>x.RefreshTokenHash==hash,ct);
         if(session is null||!session.IsActive(now))throw new UnauthorizedAccessException("Refresh token is invalid or expired.");
         var account=await accounts.GetAccount(session.UserId,ct)??throw new UnauthorizedAccessException();
+        if (account.IsDisabled || !await db.Users.AnyAsync(user => user.Id == session.UserId && !user.IsDisabled &&
+                (user.LastDisabledAt == null || session.CreatedAt > user.LastDisabledAt), ct))
+            throw new UnauthorizedAccessException("Account or session is inactive.");
         session.Revoke(now);await db.SaveChangesAsync(ct);
-        return await Issue(account,context,ct);
+        return await Issue(account, context, ct, session.CreatedAt);
     }
     public static string Hash(string token)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 }

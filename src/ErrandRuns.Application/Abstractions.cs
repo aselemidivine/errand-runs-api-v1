@@ -13,6 +13,9 @@ public interface IErrandRepository
     Task<Errand?> Find(Guid id, CancellationToken ct);
     Task<IReadOnlyList<Errand>> ListForUser(Guid userId, bool runner, bool? active, int skip, int take, CancellationToken ct);
     Task<int> CountForUser(Guid userId, bool runner, bool? active, CancellationToken ct);
+    Task<IReadOnlyList<Errand>> PendingAssignments(Guid runnerId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<Errand>>([]);
+    Task<ErrandStatus?> StatusBeforeDispute(Guid errandId, CancellationToken ct) => Task.FromResult<ErrandStatus?>(null);
     Task<IReadOnlyList<Errand>> SearchForCustomer(Guid customerId, string query, int skip, int take, CancellationToken ct);
     Task<int> CountSearchForCustomer(Guid customerId, string query, CancellationToken ct);
     Task<IReadOnlyList<Errand>> ListAvailableOffers(int take, CancellationToken ct) =>
@@ -20,6 +23,10 @@ public interface IErrandRepository
     Task<IReadOnlyList<Errand>> ListAvailableOffers(decimal minLatitude,
         decimal maxLatitude, decimal minLongitude, decimal maxLongitude,
         int take, CancellationToken ct) => ListAvailableOffers(take, ct);
+    async Task<IReadOnlyList<Errand>> ListOffersForRunner(Guid runnerId, decimal minLatitude, decimal maxLatitude,
+        decimal minLongitude, decimal maxLongitude, ErrandCategory? category, int take, CancellationToken ct) =>
+        (await ListAvailableOffers(minLatitude, maxLatitude, minLongitude, maxLongitude, take, ct))
+            .Concat(await PendingAssignments(runnerId, ct)).DistinctBy(x => x.Id).ToArray();
     void Remove(Errand value);
     Task Save(CancellationToken ct);
 }
@@ -27,6 +34,19 @@ public interface IRunnerRepository
 {
     Task<RunnerProfile?> Find(Guid id, CancellationToken ct);
     Task<IReadOnlyList<RunnerProfile>> Available(CancellationToken ct);
+    async Task<IReadOnlyList<RunnerProfile>> AvailableForErrand(Guid errandId, CancellationToken ct)
+    {
+        var eligible = new List<RunnerProfile>();
+        foreach (var runner in await Available(ct))
+            if (!await HasDeclinedOffer(runner.UserId, errandId, ct)) eligible.Add(runner);
+        return eligible;
+    }
+    Task<T> InAssignmentTransaction<T>(Func<Task<T>> work, CancellationToken ct) => work();
+    async Task<RunnerProfile?> FindEligibleForErrand(Guid errandId, Guid runnerId, CancellationToken ct) =>
+        (await AvailableForErrand(errandId, ct)).FirstOrDefault(x => x.UserId == runnerId);
+    async Task<IReadOnlyList<RunnerProfile>> ListEligibleForErrand(Guid errandId, int skip, int take, CancellationToken ct) =>
+        (await AvailableForErrand(errandId, ct)).Skip(skip).Take(take).ToArray();
+    async Task<int> CountEligibleForErrand(Guid errandId, CancellationToken ct) => (await AvailableForErrand(errandId, ct)).Count;
     Task<IReadOnlyList<NearbyRunnerCandidate>> SearchNearby(decimal minLatitude,
         decimal maxLatitude, decimal minLongitude, decimal maxLongitude,
         DateTimeOffset locationFreshAfter, int take, CancellationToken ct) =>
@@ -50,6 +70,7 @@ public interface IPrivateDocumentStorage
 {
     Task<string> Save(Guid ownerId, string purpose, DocumentUpload document, CancellationToken ct);
     Task Delete(string objectKey, CancellationToken ct);
+    Task<DocumentUpload?> Read(string objectKey, CancellationToken ct);
 }
 public interface IRunnerFinanceRepository
 {
@@ -141,7 +162,8 @@ public sealed record AccountDetails(
     string? ProfilePictureUrl,
     DateTimeOffset? ProfilePictureUpdatedAt,
     decimal Rating=0,
-    int ReviewCount=0);
+    int ReviewCount=0,
+    bool IsDisabled=false);
 public sealed record ProfilePictureUpload(byte[] Data, string ContentType);
 public sealed record ProfilePictureContent(byte[] Data, string ContentType, DateTimeOffset UpdatedAt);
 public sealed record AuthenticationResult(AccountDetails? Account, IReadOnlyDictionary<string, string[]> Errors)
@@ -263,7 +285,7 @@ public sealed record DocumentUpload(byte[] Data, string ContentType, string File
 public sealed record SubmitIdentityVerification(GovernmentIdType DocumentType, DocumentUpload Document);
 public sealed record SubmitVehicleVerification(RunnerVehicleType VehicleType, string? PlateNumber, string? MakeModel, DocumentUpload? OwnershipDocument);
 public sealed record ReviewRunnerVerification(string? Reason = null);
-public sealed record RunnerVerificationDetails(Guid RunnerId, VerificationStatus Status, GovernmentIdType? GovernmentIdType, bool HasIdentityDocument, RunnerVehicleType? VehicleType, string? VehiclePlateNumber, string? VehicleMakeModel, bool HasOwnershipDocument, DateTimeOffset? SubmittedAt, DateTimeOffset? ReviewedAt, string? RejectionReason, int ProgressPercent);
+public sealed record RunnerVerificationDetails(Guid RunnerId, VerificationStatus Status, GovernmentIdType? GovernmentIdType, bool HasIdentityDocument, RunnerVehicleType? VehicleType, string? VehiclePlateNumber, string? VehicleMakeModel, bool HasOwnershipDocument, DateTimeOffset? SubmittedAt, DateTimeOffset? ReviewedAt, string? RejectionReason, int ProgressPercent, string? IdentityDocumentUrl = null, string? OwnershipDocumentUrl = null);
 public sealed record PagedRunnerVerifications(IReadOnlyList<RunnerVerificationDetails> Items, int Page, int PageSize, int TotalCount, int TotalPages);
 public sealed record RunnerOfferStop(Guid Id, int Sequence, StopType Type, string Address, decimal Latitude, decimal Longitude, string? Instructions);
 public sealed record RunnerOfferSummary(Guid ErrandId, string Title, ErrandCategory Category, int StopCount, decimal DistanceKm, int EstimatedMinutes, MoneyDetails ExpectedEarnings, DateTimeOffset? ScheduledFor, RunnerOfferStop FirstStop);
@@ -300,7 +322,7 @@ public sealed class RunnerMatchingService(IRunnerRepository runners) : IRunnerMa
     public async Task<Guid?> FindRunner(Errand errand, CancellationToken ct)
     {
         var specialty=RunnerSpecialtyCatalog.RequiredFor(errand);
-        return (await runners.Available(ct)).OrderByDescending(x=>x.Specializations.Any(y=>y.Specialty==specialty)).ThenByDescending(x => x.Rating).ThenByDescending(x => x.CompletedErrands).Select(x => (Guid?)x.UserId).FirstOrDefault();
+        return (await runners.AvailableForErrand(errand.Id, ct)).OrderByDescending(x=>x.Specializations.Any(y=>y.Specialty==specialty)).ThenByDescending(x => x.Rating).ThenByDescending(x => x.CompletedErrands).Select(x => (Guid?)x.UserId).FirstOrDefault();
     }
 }
 
@@ -326,21 +348,34 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
 {
     public async Task<ErrandSummary> Create(CreateErrand command, CancellationToken ct)
     {
-        if (!current.IsInRole("Customer")) throw new UnauthorizedAccessException();
+        EnsureCustomer();
+        return await CreateForCustomer(current.UserId, command, null, ct);
+    }
+
+    public Task<ErrandSummary> CreateForAdmin(Guid customerId, CreateErrand command, Action<Errand> audit, CancellationToken ct) =>
+        CreateForCustomer(customerId, command, audit, ct);
+
+    private async Task<ErrandSummary> CreateForCustomer(Guid customerId, CreateErrand command, Action<Errand>? audit, CancellationToken ct)
+    {
         if (command.Stops is null) throw new DomainException("Stops are required.");
         if (command.ScheduledFor < clock.UtcNow) throw new DomainException("Scheduled time cannot be in the past.");
         var merchandise = new Money(command.MerchandiseEstimate, command.Currency);
-        var errand = new Errand(Guid.NewGuid(), current.UserId, command.Title, command.Category, command.ScheduledFor, command.PreferredProvider, command.SpecialInstructions,command.PackageWeightKg,command.PackageKind);
+        var errand = new Errand(Guid.NewGuid(), customerId, command.Title, command.Category, command.ScheduledFor, command.PreferredProvider, command.SpecialInstructions,command.PackageWeightKg,command.PackageKind);
         foreach (var s in command.Stops.OrderBy(x => x.Sequence)) errand.AddStop(new(Guid.NewGuid(), s.Sequence, s.Type, s.Address, new(s.Latitude, s.Longitude), s.Instructions));
         foreach (var item in command.Items ?? []) errand.AddItem(new(Guid.NewGuid(), item.Name, item.Quantity, item.Unit, item.EstimatedUnitPrice));
         errand.RequestEstimate();
         var quote=pricing.Quote(new(command.Category,command.Stops.OrderBy(x=>x.Sequence).Select(x=>new PricingPoint(x.Latitude,x.Longitude)).ToList(),command.PackageWeightKg,command.PackageKind,command.ScheduledFor??clock.UtcNow));
         errand.SetEstimate(quote.Fee, merchandise);
+        if (audit is not null)
+        {
+            errand.RequireManualAssignment();
+            audit(errand);
+        }
         await errands.Add(errand, ct);
         await errands.Save(ct);
-        await notifications.Publish(current.UserId, NotificationType.ErrandUpdate,
+        await notifications.Publish(customerId, NotificationType.ErrandUpdate,
             "Errand created", $"{errand.Title} has been created.", errand.Id, ct);
-        await notifications.Publish(current.UserId, NotificationType.Payment,
+        await notifications.Publish(customerId, NotificationType.Payment,
             "Payment required", $"Pay for {errand.Title} to start finding a runner.", errand.Id, ct);
         return Map(errand);
     }
@@ -373,9 +408,20 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
         var existing = await Owned(id, false, ct); existing.EnsureCanDeleteUnpaid();
         if (marketplace is not null && await marketplace.HasOrderForErrand(id, ct))
             throw new DomainException("Marketplace orders must be changed in the food cart before checkout.");
+        ReplaceUnpaid(existing, command, pricing, clock.UtcNow);
+        var payment = payments is null ? null : await payments.FindCurrentForErrand(id, ct);
+        if (payment?.Status is PaymentStatus.Pending or PaymentStatus.Authorized) payment.MarkFailed(clock.UtcNow);
+        await errands.Save(ct);
+        await notifications.Publish(current.UserId, NotificationType.ErrandUpdate, "Errand updated",
+            $"{existing.Title} and its estimate have been updated.", existing.Id, ct);
+        return MapDetails(existing);
+    }
+
+    public static void ReplaceUnpaid(Errand existing, CreateErrand command, IPricingService pricing, DateTimeOffset now)
+    {
         if (command.Stops is null || command.Stops.Count == 0) throw new DomainException("Stops are required.");
-        if (command.ScheduledFor < clock.UtcNow) throw new DomainException("Scheduled time cannot be in the past.");
-        var replacement = new Errand(existing.Id, current.UserId, command.Title, command.Category,
+        if (command.ScheduledFor < now) throw new DomainException("Scheduled time cannot be in the past.");
+        var replacement = new Errand(existing.Id, existing.CustomerId, command.Title, command.Category,
             command.ScheduledFor, command.PreferredProvider, command.SpecialInstructions,
             command.PackageWeightKg, command.PackageKind);
         foreach (var stop in command.Stops.OrderBy(x => x.Sequence))
@@ -386,15 +432,9 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
         replacement.RequestEstimate();
         var quote = pricing.Quote(new(command.Category,
             command.Stops.OrderBy(x => x.Sequence).Select(x => new PricingPoint(x.Latitude, x.Longitude)).ToList(),
-            command.PackageWeightKg, command.PackageKind, command.ScheduledFor ?? clock.UtcNow));
+            command.PackageWeightKg, command.PackageKind, command.ScheduledFor ?? now));
         replacement.SetEstimate(quote.Fee, new Money(command.MerchandiseEstimate, command.Currency));
         existing.ReplaceUnpaid(replacement);
-        var payment = payments is null ? null : await payments.FindCurrentForErrand(id, ct);
-        if (payment?.Status is PaymentStatus.Pending or PaymentStatus.Authorized) payment.MarkFailed(clock.UtcNow);
-        await errands.Save(ct);
-        await notifications.Publish(current.UserId, NotificationType.ErrandUpdate, "Errand updated",
-            $"{existing.Title} and its estimate have been updated.", existing.Id, ct);
-        return MapDetails(existing);
     }
     public async Task<ErrandEstimate> GetEstimate(Guid id, CancellationToken ct)
     {
@@ -406,8 +446,9 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
     {
         var e = await Owned(id, false, ct);
         var runnerId = e.RunnerId;
+        var previous = e.Status == ErrandStatus.Disputed ? await errands.StatusBeforeDispute(id, ct) : e.Status;
         e.Cancel(current.UserId);
-        if (runnerId is Guid idOfRunner)
+        if (runnerId is Guid idOfRunner && previous is { } status && Errand.IsAcceptedRunnerWork(status))
         {
             var runner = await runners.Find(idOfRunner, ct);
             if (runner?.Status == RunnerStatus.Busy) runner.ReleaseAssignment();
@@ -470,15 +511,72 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
     }
     public async Task<ErrandSummary> Match(Guid id, CancellationToken ct)
     {
-        var e = await Owned(id, false, ct); e.BeginMatching(); var runnerId = await matching.FindRunner(e, ct) ?? throw new DomainException("No eligible runner is currently available.");
-        var runner = await runners.Find(runnerId, ct) ?? throw new DomainException("Matched runner was not found.");
-        runner.Assign(); e.AssignRunner(runnerId); await errands.Save(ct);
-        await notifications.Publish(runnerId, NotificationType.NewAssignment, "New errand assignment", e.Title, e.Id, ct);
-        await notifications.Publish(e.CustomerId, NotificationType.ErrandUpdate, "Runner matched", $"A runner has been matched with {e.Title}.", e.Id, ct);
+        var (e, runnerId) = await runners.InAssignmentTransaction(async () =>
+        {
+            var errand = await Owned(id, false, ct);
+            if (errand.RequiresManualAssignment) throw new DomainException("This errand is awaiting assignment by an administrator.");
+            errand.BeginMatching();
+            var eligible = await matching.FindRunner(errand, ct) ?? throw new DomainException("No eligible runner is currently available.");
+            if (await runners.HasDeclinedOffer(eligible, id, ct)) throw new DomainException("This runner has declined the errand.");
+            errand.AssignRunner(eligible);
+            await errands.Save(ct);
+            return (errand, eligible);
+        }, ct);
+        await NotifyRunnerAssignment(e, runnerId, ct);
         return Map(e);
     }
-    public async Task<ErrandSummary> Accept(Guid id, CancellationToken ct) { var e = await Owned(id, true, ct); e.Accept(current.UserId); await errands.Save(ct); await notifications.Publish(e.CustomerId, NotificationType.ErrandUpdate, "Runner accepted your errand", e.Title, e.Id, ct); return Map(e); }
-    public async Task<ErrandSummary> Decline(Guid id, CancellationToken ct) { var e = await Owned(id, true, ct); e.Decline(current.UserId); var runner = await runners.Find(current.UserId, ct) ?? throw new KeyNotFoundException("Runner not found."); runner.ReleaseAssignment(); await errands.Save(ct); return Map(e); }
+
+    public async Task<ErrandSummary> AssignForAdmin(Guid id, Guid runnerId, Action<Errand> audit, CancellationToken ct)
+    {
+        var errand = await runners.InAssignmentTransaction(async () =>
+        {
+            var value = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand not found.");
+            value.BeginMatching();
+            if (await runners.FindEligibleForErrand(id, runnerId, ct) is null)
+                throw new DomainException("The selected runner is unavailable or has declined this errand.");
+            value.RequireManualAssignment();
+            value.AssignRunner(runnerId);
+            audit(value);
+            await errands.Save(ct);
+            return value;
+        }, ct);
+        await NotifyRunnerAssignment(errand, runnerId, ct);
+        return Map(errand);
+    }
+
+    private async Task NotifyRunnerAssignment(Errand errand, Guid runnerId, CancellationToken ct)
+    {
+        await notifications.Publish(runnerId, NotificationType.NewAssignment, "New errand assignment", errand.Title, errand.Id, ct);
+        await notifications.Publish(errand.CustomerId, NotificationType.ErrandUpdate, "Runner matched",
+            $"A runner has been matched with {errand.Title}.", errand.Id, ct);
+    }
+    public async Task<ErrandSummary> Accept(Guid id, CancellationToken ct)
+    {
+        var e = await runners.InAssignmentTransaction(async () =>
+        {
+            var errand = await Owned(id, true, ct);
+            if (await runners.HasDeclinedOffer(current.UserId, id, ct)) throw new DomainException("This errand has been declined.");
+            var runner = await runners.Find(current.UserId, ct) ?? throw new KeyNotFoundException("Runner not found.");
+            runner.Assign();
+            errand.Accept(current.UserId);
+            foreach (var pending in await errands.PendingAssignments(current.UserId, ct))
+                if (pending.Id != id) pending.Decline(current.UserId);
+            await errands.Save(ct);
+            return errand;
+        }, ct);
+        await notifications.Publish(e.CustomerId, NotificationType.ErrandUpdate, "Runner accepted your errand", e.Title, e.Id, ct);
+        return Map(e);
+    }
+
+    public Task<ErrandSummary> Decline(Guid id, CancellationToken ct) => runners.InAssignmentTransaction(async () =>
+    {
+        var errand = await Owned(id, true, ct);
+        errand.Decline(current.UserId);
+        if (!await runners.HasDeclinedOffer(current.UserId, id, ct))
+            runners.AddDeclinedOffer(new RunnerDeclinedOffer(current.UserId, id, clock.UtcNow));
+        await errands.Save(ct);
+        return Map(errand);
+    }, ct);
     public async Task<ErrandSummary> StartJourney(Guid id, CancellationToken ct) { var e = await Owned(id, true, ct); e.StartJourney(current.UserId); await errands.Save(ct); await notifications.Publish(e.CustomerId, NotificationType.ErrandUpdate, "Runner is on the way", e.Title, e.Id, ct); return Map(e); }
     public async Task<ErrandSummary> StartStop(Guid id, Guid stopId, CancellationToken ct) { var e = await Owned(id, true, ct); e.StartStop(current.UserId, stopId); await errands.Save(ct); var stop = e.Stops.Single(x => x.Id == stopId); await notifications.Publish(e.CustomerId, NotificationType.ErrandUpdate, "Runner reached a stop", $"Stop {stop.Sequence} of {e.Stops.Count} is in progress.", e.Id, ct); return Map(e); }
     public async Task<ErrandSummary> CompleteStop(Guid id, Guid stopId, CancellationToken ct) { var e = await Owned(id, true, ct); e.CompleteStop(current.UserId, stopId, clock.UtcNow); string? code = null; if (e.Status == ErrandStatus.AwaitingConfirmation) { var challenge = completionCodes?.Generate(e.Id) ?? throw new InvalidOperationException("Completion code protection is not configured."); code = challenge.Code; e.IssueCompletionCode(challenge.Hash, clock.UtcNow); } await errands.Save(ct); await notifications.Publish(e.CustomerId, NotificationType.ErrandUpdate, "Errand stop completed", $"Progress: {e.Stops.Count(x => x.Status == StopStatus.Completed)} of {e.Stops.Count} stops.", e.Id, ct); if (code is not null) await notifications.Publish(e.CustomerId, NotificationType.System, "Your delivery confirmation code", $"Give code {code} to your runner only after you receive your errand.", e.Id, ct); return Map(e); }

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using ErrandRuns.Domain.Errands;
 using ErrandRuns.Infrastructure;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -112,6 +113,83 @@ public sealed class RunnerVerificationAndOffersTests : IClassFixture<WebApplicat
         var content = new ByteArrayContent([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
         content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
         return content;
+    }
+
+    [Fact]
+    public async Task RunnerAssignment_declines_are_excluded_and_pending_assignments_keep_the_runner_online()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var first = app.CreateClient();
+        using var second = app.CreateClient();
+        using var customer = app.CreateClient();
+        first.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await Register(first, "runners", ct));
+        second.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await Register(second, "runners", ct));
+        customer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await Register(customer, "customers", ct));
+        using var firstAccount = await GetJson(first, "/api/v1/auth/me", ct);
+        using var secondAccount = await GetJson(second, "/api/v1/auth/me", ct);
+        using var customerAccount = await GetJson(customer, "/api/v1/auth/me", ct);
+        var firstId = firstAccount.RootElement.GetProperty("id").GetGuid();
+        var secondId = secondAccount.RootElement.GetProperty("id").GetGuid();
+        var customerId = customerAccount.RootElement.GetProperty("id").GetGuid();
+        var matchedErrandId = Guid.NewGuid();
+        var nearbyErrandId = Guid.NewGuid();
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            foreach (var runner in await db.Runners.Where(x => x.UserId == firstId || x.UserId == secondId).ToListAsync(ct))
+            {
+                runner.SubmitVerification();
+                runner.Approve();
+                runner.SetAvailable(true);
+                runner.UpdateRating(runner.UserId == firstId ? 5m : 4m);
+            }
+            foreach (var errandId in new[] { matchedErrandId, nearbyErrandId })
+            {
+                var errand = new Errand(errandId, customerId, "Grocery run", ErrandCategory.Grocery);
+                errand.AddStop(new ErrandStop(Guid.NewGuid(), 1, StopType.Shopping, "Lekki Market", new GeoPoint(6.45m, 3.47m), null));
+                errand.RequestEstimate();
+                errand.SetEstimate();
+                errand.ConfirmPayment();
+                db.Errands.Add(errand);
+            }
+            await db.SaveChangesAsync(ct);
+        }
+
+        const string runnerApi = "/api/v1/runners/me";
+        var matchPath = $"/api/v1/errands/{matchedErrandId:D}/match";
+        using var match = await customer.PostAsync(matchPath, null, ct);
+        match.EnsureSuccessStatusCode();
+        using var assigned = JsonDocument.Parse(await match.Content.ReadAsStringAsync(ct));
+        Assert.Equal(firstId, assigned.RootElement.GetProperty("runnerId").GetGuid());
+        using var pending = await GetJson(first, $"{runnerApi}/dashboard", ct);
+        Assert.True(pending.RootElement.GetProperty("isAvailable").GetBoolean());
+
+        using var decline = await first.PostAsync($"{runnerApi}/jobs/{matchedErrandId:D}/decline", null, ct);
+        decline.EnsureSuccessStatusCode();
+        using var nearbyDecline = await first.PostAsync($"{runnerApi}/offers/{nearbyErrandId:D}/decline", null, ct);
+        Assert.Equal(HttpStatusCode.NoContent, nearbyDecline.StatusCode);
+        using var declinedStatus = await GetJson(first, $"{runnerApi}/dashboard", ct);
+        Assert.True(declinedStatus.RootElement.GetProperty("isAvailable").GetBoolean());
+        using var declinedAccept = await first.PostAsync($"{runnerApi}/offers/{nearbyErrandId:D}/accept", null, ct);
+        Assert.Equal(HttpStatusCode.Conflict, declinedAccept.StatusCode);
+
+        using var rematch = await customer.PostAsync(matchPath, null, ct);
+        rematch.EnsureSuccessStatusCode();
+        using var reassigned = JsonDocument.Parse(await rematch.Content.ReadAsStringAsync(ct));
+        Assert.Equal(secondId, reassigned.RootElement.GetProperty("runnerId").GetGuid());
+        using var accepted = await second.PostAsync($"{runnerApi}/jobs/{matchedErrandId:D}/accept", null, ct);
+        accepted.EnsureSuccessStatusCode();
+        using var active = await GetJson(second, $"{runnerApi}/dashboard", ct);
+        Assert.False(active.RootElement.GetProperty("isAvailable").GetBoolean());
+        using var noCandidate = await customer.PostAsync($"/api/v1/errands/{nearbyErrandId:D}/match", null, ct);
+        Assert.Equal(HttpStatusCode.Conflict, noCandidate.StatusCode);
+    }
+
+    private static async Task<JsonDocument> GetJson(HttpClient client, string path, CancellationToken ct)
+    {
+        using var response = await client.GetAsync(path, ct);
+        response.EnsureSuccessStatusCode();
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
     }
 
     private static async Task<string> Register(HttpClient client, string kind, CancellationToken ct)

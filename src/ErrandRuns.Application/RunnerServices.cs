@@ -23,9 +23,15 @@ public sealed class RunnerService(
 
     public async Task<RunnerDashboard> SetAvailability(bool available, CancellationToken ct)
     {
-        var runner = await Profile(ct);
-        runner.SetAvailable(available);
-        await runners.Save(ct);
+        await runners.InAssignmentTransaction(async () =>
+        {
+            var runner = await Profile(ct);
+            runner.SetAvailable(available);
+            if (!available)
+                foreach (var pending in await errands.PendingAssignments(current.UserId, ct)) pending.Decline(current.UserId);
+            await runners.Save(ct);
+            return true;
+        }, ct);
         return await Dashboard(ct);
     }
 

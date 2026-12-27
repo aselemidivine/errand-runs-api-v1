@@ -7,28 +7,37 @@ public static class AdminPermissions
 {
     public const string DashboardRead = "admin.dashboard.read";
     public const string UsersRead = "admin.users.read";
+    public const string UsersManage = "admin.users.manage";
     public const string ErrandsRead = "admin.errands.read";
+    public const string ErrandsManage = "admin.errands.manage";
+    public const string ErrandsDispatch = "admin.errands.dispatch";
     public const string ErrandsCancel = "admin.errands.cancel";
     public const string RunnerReview = "admin.runners.review";
+    public const string RunnersRead = "admin.runners.read";
     public const string VendorReview = "admin.vendors.review";
+    public const string VendorsRead = "admin.vendors.read";
+    public const string VendorsManage = "admin.vendors.manage";
     public const string DisputesManage = "admin.disputes.manage";
     public const string StaffManage = "admin.staff.manage";
     public const string SecurityRead = "admin.security.read";
     public const string AuditRead = "admin.audit.read";
+    public const string NotificationsRead = "admin.notifications.read";
+    public const string CommunicationsSend = "admin.communications.send";
 
     public static readonly string[] All =
     [
-        DashboardRead, UsersRead, ErrandsRead, ErrandsCancel, RunnerReview,
-        VendorReview, DisputesManage, StaffManage, SecurityRead, AuditRead
+        DashboardRead, UsersRead, UsersManage, ErrandsRead, ErrandsManage, ErrandsDispatch, ErrandsCancel,
+        RunnerReview, RunnersRead, VendorReview, VendorsRead, VendorsManage, DisputesManage,
+        StaffManage, SecurityRead, AuditRead, NotificationsRead, CommunicationsSend
     ];
 
     public static readonly IReadOnlyDictionary<string, string[]> StaffRolePermissions =
         new Dictionary<string, string[]>(StringComparer.Ordinal)
         {
             ["Admin"] = All,
-            ["OperationsAdmin"] = [DashboardRead, ErrandsRead, ErrandsCancel, RunnerReview, VendorReview, DisputesManage],
+            ["OperationsAdmin"] = [DashboardRead, ErrandsRead, ErrandsCancel, RunnerReview, RunnersRead, VendorReview, VendorsRead, DisputesManage],
             ["SupportAdmin"] = [DashboardRead, UsersRead, ErrandsRead, DisputesManage],
-            ["ComplianceAdmin"] = [DashboardRead, UsersRead, RunnerReview, VendorReview, DisputesManage, SecurityRead, AuditRead],
+            ["ComplianceAdmin"] = [DashboardRead, UsersRead, RunnerReview, RunnersRead, VendorReview, VendorsRead, DisputesManage, SecurityRead, AuditRead],
             ["SecurityAdmin"] = [DashboardRead, StaffManage, SecurityRead, AuditRead],
             ["AnalystAdmin"] = [DashboardRead, UsersRead, ErrandsRead]
         };

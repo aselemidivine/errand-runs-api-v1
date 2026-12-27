@@ -30,11 +30,33 @@ public sealed class LocalPrivateDocumentStorage(IConfiguration configuration) : 
 
     public Task Delete(string objectKey, CancellationToken ct)
     {
-        var relative = objectKey.Replace('/', Path.DirectorySeparatorChar);
-        var path = Path.GetFullPath(Path.Combine(root, relative));
-        if (!path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Invalid private document path.");
+        var path = ResolvePath(objectKey);
         if (File.Exists(path)) File.Delete(path);
         return Task.CompletedTask;
+    }
+
+    public async Task<DocumentUpload?> Read(string objectKey, CancellationToken ct)
+    {
+        var path = ResolvePath(objectKey);
+        var contentType = Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".pdf" => "application/pdf",
+            _ => null
+        };
+        if (contentType is null) return null;
+        try { return new DocumentUpload(await File.ReadAllBytesAsync(path, ct), contentType, Path.GetFileName(path)); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private string ResolvePath(string objectKey)
+    {
+        var path = Path.GetFullPath(Path.Combine(root, objectKey.Replace('/', Path.DirectorySeparatorChar)));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, comparison))
+            throw new InvalidOperationException("Invalid private document path.");
+        return path;
     }
 }

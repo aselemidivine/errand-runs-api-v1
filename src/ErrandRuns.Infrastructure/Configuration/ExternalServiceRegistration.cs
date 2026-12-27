@@ -33,8 +33,9 @@ public static class ExternalServiceRegistration
                     || Uri.TryCreate(x.CallbackUrl, UriKind.Absolute, out _))),
             "A Paystack secret key, valid base URL, and optional valid callback URL are required when enabled.");
         Bind<SendGridOptions>(services, configuration, SendGridOptions.SectionName,
-            x => !x.Enabled || (HasValue(x.ApiKey) && HasValue(x.FromEmail)),
-            "SendGrid API key and sender email are required when enabled.");
+            x => !x.Enabled || (HasValue(x.ApiKey) && HasValue(x.FromEmail)
+                && Uri.TryCreate(x.BaseUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps),
+            "SendGrid API key, sender email, and HTTPS base URL are required when enabled.");
         Bind<TermiiOptions>(services, configuration, TermiiOptions.SectionName,
             x => !x.Enabled || HasValue(x.ApiKey), "Termii API key is required when enabled.");
         Bind<SmileIdentityOptions>(services, configuration, SmileIdentityOptions.SectionName,
@@ -76,6 +77,7 @@ public static class ExternalServiceRegistration
         services.AddScoped<IIpGeolocationProvider>(provider => provider.GetRequiredService<IpApiCoGeolocationClient>());
         AddClient<PaystackOptions>(services, "Paystack", x => x.BaseUrl);
         AddClient<SendGridOptions>(services, "SendGrid", x => x.BaseUrl);
+        services.AddScoped<IAdminEmailSender, SendGridAdminEmailSender>();
         AddClient<TermiiOptions>(services, "Termii", x => x.BaseUrl);
         AddClient<SmileIdentityOptions>(services, "SmileIdentity", x => x.BaseUrl);
         return services;

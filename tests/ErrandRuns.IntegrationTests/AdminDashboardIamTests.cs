@@ -4,10 +4,19 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Json;
 using ErrandRuns.Api;
+using ErrandRuns.Application;
+using ErrandRuns.Domain.Communications;
+using ErrandRuns.Domain.Errands;
+using ErrandRuns.Domain.Runners;
+using ErrandRuns.Domain.Security;
+using ErrandRuns.Domain.Vendors;
+using ErrandRuns.Infrastructure;
 using ErrandRuns.Infrastructure.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -19,15 +28,324 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
 
     public AdminDashboardIamTests(WebApplicationFactory<Program> factory) => app = factory.WithWebHostBuilder(builder =>
     {
+        var testId = Guid.NewGuid().ToString("N");
         builder.UseEnvironment("Testing");
+        builder.ConfigureTestServices(services => services.AddDbContext<ErrandRunsDbContext>(options =>
+            options.UseInMemoryDatabase($"AdminDashboardIamTests-{testId}")));
         builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
             new Dictionary<string, string?>
             {
                 ["Database:Provider"] = "InMemory",
                 ["ExternalServices:Paystack:Enabled"] = "false",
-                ["PrivateDocuments:RootPath"] = Path.Combine(Path.GetTempPath(), "errandruns-tests", Guid.NewGuid().ToString("N"))
+                ["PrivateDocuments:RootPath"] = Path.Combine(Path.GetTempPath(), "errandruns-tests", testId)
             }));
     });
+
+    [Fact]
+    public async Task Admin_can_download_verification_documents_from_the_queue()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = app.CreateClient();
+        using var runner = app.CreateClient();
+        var (adminId, email, _) = await Register(admin, "customers", ct);
+        var (runnerId, _, runnerToken) = await Register(runner, "runners", ct);
+        byte[] png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        byte[] pdf = "%PDF-1.4"u8.ToArray();
+        using (var scope = app.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var staff = await users.FindByIdAsync(adminId.ToString());
+            Assert.NotNull(staff);
+            Assert.True((await users.AddToRoleAsync(staff, "Admin")).Succeeded);
+            var storage = scope.ServiceProvider.GetRequiredService<IPrivateDocumentStorage>();
+            var identity = await storage.Save(runnerId, "government-id", new DocumentUpload(png, "image/png", "id.png"), ct);
+            var ownership = await storage.Save(runnerId, "vehicle-ownership", new DocumentUpload(pdf, "application/pdf", "ownership.pdf"), ct);
+            var verification = new RunnerVerification(runnerId);
+            verification.SetIdentity(GovernmentIdType.DriversLicense, identity);
+            verification.SetVehicle(RunnerVehicleType.Car, "ABC123", "Test car", ownership);
+            verification.Submit(DateTimeOffset.UtcNow);
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            db.RunnerVerifications.Add(verification);
+            await db.SaveChangesAsync(ct);
+        }
+        using var login = await admin.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = email, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        runner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", runnerToken);
+        using var queue = await ReadList(admin, "/api/v1/admin/runner-verifications?page=1&pageSize=20", ct);
+        var item = Assert.Single(queue.RootElement.GetProperty("items").EnumerateArray());
+        var identityUrl = item.GetProperty("identityDocumentUrl").GetString();
+        using var denied = await runner.GetAsync(identityUrl, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        using var image = await admin.GetAsync(identityUrl, ct);
+        image.EnsureSuccessStatusCode();
+        Assert.Equal(png, await image.Content.ReadAsByteArrayAsync(ct));
+        using var document = await admin.GetAsync(item.GetProperty("ownershipDocumentUrl").GetString(), ct);
+        document.EnsureSuccessStatusCode();
+        Assert.Equal("application/pdf", document.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(pdf, await document.Content.ReadAsByteArrayAsync(ct));
+        Assert.True(document.Headers.CacheControl?.NoStore);
+    }
+
+    [Fact]
+    public async Task AdminDispatch_creates_pays_and_manually_offers_an_errand()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = app.CreateClient();
+        using var customer = app.CreateClient();
+        using var runner = app.CreateClient();
+        var (adminId, adminEmail, _) = await Register(admin, "customers", ct);
+        var (customerId, _, customerToken) = await Register(customer, "customers", ct);
+        var (runnerId, runnerEmail, runnerToken) = await Register(runner, "runners", ct);
+        var openErrandId = Guid.NewGuid();
+        using (var scope = app.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var staff = await users.FindByIdAsync(adminId.ToString());
+            Assert.NotNull(staff);
+            Assert.True((await users.AddToRoleAsync(staff, "Admin")).Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            var profile = db.Runners.Single(x => x.UserId == runnerId);
+            profile.SubmitVerification();
+            profile.Approve();
+            profile.SetAvailable(true);
+            profile.SetSpecialties([RunnerSpecialty.GroceryShopping]);
+            profile.UpdateLocation(6.45m, 3.47m, DateTimeOffset.UtcNow.AddMinutes(-8));
+            var open = new Errand(openErrandId, customerId, "Nearby grocery run", ErrandCategory.Grocery);
+            open.AddStop(new ErrandStop(Guid.NewGuid(), 1, StopType.Shopping, "Market Road", new GeoPoint(6.45m, 3.47m), null));
+            open.RequestEstimate();
+            open.SetEstimate();
+            open.ConfirmPayment();
+            db.Errands.Add(open);
+            await db.SaveChangesAsync(ct);
+        }
+        using var login = await admin.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = adminEmail, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        customer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", customerToken);
+        runner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", runnerToken);
+
+        using var listedUsers = await ReadList(admin, $"/api/v1/admin/users?search={runnerEmail}", ct);
+        Assert.Equal("GroceryShopping", Assert.Single(Assert.Single(listedUsers.RootElement.GetProperty("items").EnumerateArray())
+            .GetProperty("specialties").EnumerateArray()).GetString());
+        using var listedRunners = await ReadList(admin, "/api/v1/admin/runners?status=Available", ct);
+        var listedRunner = Assert.Single(listedRunners.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("userId").GetGuid() == runnerId);
+        Assert.Equal("GroceryShopping", Assert.Single(listedRunner.GetProperty("specialties").EnumerateArray()).GetString());
+        using var discovery = await ReadList(customer, "/api/v1/customers/runners/nearby?latitude=6.45&longitude=3.47&radiusKm=25", ct);
+        Assert.Contains(discovery.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("runnerId").GetGuid() == runnerId);
+
+        const string root = "/api/v1/admin/errands";
+        using var created = await admin.PostAsJsonAsync(root, new { customerId, errand = new
+        {
+            title = "Manually dispatched grocery run", category = "Grocery", merchandiseEstimate = 5000,
+            stops = new[] { new { sequence = 1, type = "Shopping", address = "Market Road", latitude = 6.45m, longitude = 3.47m } }
+        } }, ct);
+        Assert.True(created.IsSuccessStatusCode, await created.Content.ReadAsStringAsync(ct));
+        using var createdBody = JsonDocument.Parse(await created.Content.ReadAsStringAsync(ct));
+        var errandId = createdBody.RootElement.GetProperty("id").GetGuid();
+        var dispatch = $"{root}/{errandId:D}";
+        using var premature = await admin.PostAsJsonAsync($"{dispatch}/assign", new { runnerId }, ct);
+        Assert.Equal(HttpStatusCode.Conflict, premature.StatusCode);
+        using var candidates = await ReadList(admin, $"{dispatch}/eligible-runners", ct);
+        Assert.Contains(candidates.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("runnerId").GetGuid() == runnerId);
+        using var init = new HttpRequestMessage(HttpMethod.Post, $"{dispatch}/payments/initialize")
+        { Content = JsonContent.Create(new { paymentMethod = "card" }) };
+        init.Headers.Add("Idempotency-Key", $"admin-{Guid.NewGuid():N}");
+        using var initialized = await admin.SendAsync(init, ct);
+        Assert.True(initialized.IsSuccessStatusCode, await initialized.Content.ReadAsStringAsync(ct));
+        using var payment = JsonDocument.Parse(await initialized.Content.ReadAsStringAsync(ct));
+        var paymentId = payment.RootElement.GetProperty("id").GetGuid();
+        using var verified = await admin.PostAsync($"{dispatch}/payments/{paymentId:D}/verify", null, ct);
+        Assert.True(verified.IsSuccessStatusCode, await verified.Content.ReadAsStringAsync(ct));
+        using var confirmed = JsonDocument.Parse(await verified.Content.ReadAsStringAsync(ct));
+        Assert.Equal("Confirmed", confirmed.RootElement.GetProperty("status").GetString());
+        const string nearby = "/api/v1/runners/me/offers?radiusKm=25";
+        using var publicOffers = await ReadList(runner, nearby, ct);
+        Assert.Contains(publicOffers.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("errandId").GetGuid() == openErrandId);
+        Assert.DoesNotContain(publicOffers.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("errandId").GetGuid() == errandId);
+        using var assigned = await admin.PostAsJsonAsync($"{dispatch}/assign", new { runnerId }, ct);
+        Assert.True(assigned.IsSuccessStatusCode, await assigned.Content.ReadAsStringAsync(ct));
+        using var privateOffers = await ReadList(runner, nearby, ct);
+        Assert.Contains(privateOffers.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("errandId").GetGuid() == errandId);
+    }
+
+    [Fact]
+    public async Task Admin_can_email_and_publish_announcements_to_selected_accounts_once_per_dispatch()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var mail = new CaptureMail();
+        using var configuredApp = app.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["ExternalServices:SendGrid:Enabled"] = "true",
+                    ["ExternalServices:SendGrid:ApiKey"] = "integration-test-key",
+                    ["ExternalServices:SendGrid:FromEmail"] = "support@example.com"
+                }));
+            builder.ConfigureServices(services => services.AddHttpClient("SendGrid").ConfigurePrimaryHttpMessageHandler(() => mail));
+        });
+        using var admin = configuredApp.CreateClient();
+        using var recipient = configuredApp.CreateClient();
+        var (adminId, adminEmail, _) = await Register(admin, "customers", ct);
+        var (firstId, firstEmail, firstToken) = await Register(recipient, "customers", ct);
+        var (secondId, secondEmail, _) = await Register(recipient, "vendors", ct);
+        using (var scope = configuredApp.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var adminUser = await users.FindByIdAsync(adminId.ToString());
+            Assert.NotNull(adminUser);
+            Assert.True((await users.AddToRoleAsync(adminUser, "Admin")).Succeeded);
+        }
+
+        using var login = await admin.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = adminEmail, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        recipient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", firstToken);
+        const string emails = "/api/v1/admin/communications/emails";
+        const string announcements = "/api/v1/admin/communications/announcements";
+        var email = new { dispatchId = Guid.NewGuid(), recipientUserIds = new[] { firstId, secondId, firstId }, subject = "Service update", body = "Email content" };
+        using var forbidden = await recipient.PostAsJsonAsync(emails, email, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using var unknown = await admin.PostAsJsonAsync(emails, email with { recipientUserIds = [Guid.NewGuid()] }, ct);
+        Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+        using var accepted = await admin.PostAsJsonAsync(emails, email, ct);
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        using var repeatedEmail = await admin.PostAsJsonAsync(emails, email, ct);
+        Assert.Equal(HttpStatusCode.Conflict, repeatedEmail.StatusCode);
+        using var payload = JsonDocument.Parse(Assert.Single(mail.Requests));
+        var envelopes = payload.RootElement.GetProperty("personalizations").EnumerateArray();
+        Assert.Equal(new[] { firstEmail, secondEmail }.Order(), envelopes.Select(x =>
+            Assert.Single(x.GetProperty("to").EnumerateArray()).GetProperty("email").GetString()!).Order());
+
+        var announcement = new { dispatchId = Guid.NewGuid(), recipientUserIds = new[] { firstId }, title = "Service announcement", body = "In-app content" };
+        using var published = await admin.PostAsJsonAsync(announcements, announcement, ct);
+        published.EnsureSuccessStatusCode();
+        using var repeatedAnnouncement = await admin.PostAsJsonAsync(announcements, announcement, ct);
+        Assert.Equal(HttpStatusCode.Conflict, repeatedAnnouncement.StatusCode);
+        using var inbox = await ReadList(recipient, "/api/v1/notifications?page=1&pageSize=20", ct);
+        var notice = Assert.Single(inbox.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("type").GetString() == "Announcement");
+        Assert.Equal("In-app content", notice.GetProperty("body").GetString());
+        using var history = await ReadList(admin, "/api/v1/admin/communications?channel=Email&status=Accepted&pageSize=1", ct);
+        var historyItem = Assert.Single(history.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(email.dispatchId, historyItem.GetProperty("dispatchId").GetGuid());
+        Assert.Equal("Service update", historyItem.GetProperty("title").GetString());
+        Assert.Equal("Email content", historyItem.GetProperty("body").GetString());
+        using var detail = await ReadList(admin, $"/api/v1/admin/communications/{announcement.dispatchId:D}", ct);
+        Assert.Equal("Published", detail.RootElement.GetProperty("status").GetString());
+        Assert.Equal("Service announcement", detail.RootElement.GetProperty("title").GetString());
+        Assert.Equal("In-app content", detail.RootElement.GetProperty("body").GetString());
+        Assert.Equal(firstId, Assert.Single(detail.RootElement.GetProperty("recipientUserIds").EnumerateArray()).GetGuid());
+        using var privateHistory = await recipient.GetAsync("/api/v1/admin/communications", ct);
+        Assert.Equal(HttpStatusCode.Forbidden, privateHistory.StatusCode);
+        using var audit = await ReadList(admin, "/api/v1/admin/audit", ct);
+        Assert.Contains("communication.email.accepted", audit.RootElement.GetRawText());
+        Assert.Contains("communication.announcement.sent", audit.RootElement.GetRawText());
+        Assert.DoesNotContain("Email content", audit.RootElement.GetRawText());
+    }
+
+    [Fact]
+    public async Task Vendor_can_submit_and_resubmit_private_documents_for_admin_review()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = app.CreateClient();
+        using var vendor = app.CreateClient();
+        using var otherVendor = app.CreateClient();
+        var (adminId, adminEmail, _) = await Register(admin, "customers", ct);
+        var (_, _, vendorToken) = await Register(vendor, "vendors", ct);
+        var (_, _, otherToken) = await Register(otherVendor, "vendors", ct);
+        using (var scope = app.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await users.FindByIdAsync(adminId.ToString());
+            Assert.True((await users.AddToRoleAsync(user!, "Admin")).Succeeded);
+        }
+        using var login = await admin.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = adminEmail, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        admin.DefaultRequestHeaders.Authorization = new("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        vendor.DefaultRequestHeaders.Authorization = new("Bearer", vendorToken);
+        otherVendor.DefaultRequestHeaders.Authorization = new("Bearer", otherToken);
+
+        using var profile = await vendor.PostAsJsonAsync("/api/v1/vendors/me/profile",
+            new { name = "Test Grocer", type = "Grocery", address = "Market Road", latitude = 6.5m, longitude = 3.4m }, ct);
+        profile.EnsureSuccessStatusCode();
+        using var store = JsonDocument.Parse(await profile.Content.ReadAsStringAsync(ct));
+        var vendorId = store.RootElement.GetProperty("id").GetGuid();
+        var reviewPath = $"/api/v1/admin/vendors/{vendorId:D}/review";
+        using var premature = await admin.PostAsJsonAsync(reviewPath,
+            new { decision = "approve", reason = "Checked documents", submissionId = Guid.NewGuid() }, ct);
+        Assert.Equal(HttpStatusCode.Conflict, premature.StatusCode);
+
+        const string vendorPath = "/api/v1/vendors/me/verification";
+        var pdf = "%PDF-1.4 test"u8.ToArray();
+        MultipartFormDataContent Upload()
+        {
+            var form = new MultipartFormDataContent();
+            form.Add(new StringContent("Test Grocer Ltd"), "legalBusinessName");
+            form.Add(new StringContent("RC123456"), "registrationNumber");
+            form.Add(new ByteArrayContent(pdf), "document", "registration.pdf");
+            return form;
+        }
+
+        using var upload = Upload();
+        using var submitted = await vendor.PostAsync(vendorPath, upload, ct);
+        Assert.Equal(HttpStatusCode.Created, submitted.StatusCode);
+        using var submission = JsonDocument.Parse(await submitted.Content.ReadAsStringAsync(ct));
+        var firstId = submission.RootElement.GetProperty("submissionId").GetGuid();
+        using var forbidden = await otherVendor.GetAsync($"/api/v1/admin/vendor-verifications/{vendorId:D}/document/{firstId:D}", ct);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using var crossAccount = await otherVendor.GetAsync($"{vendorPath}/document/{firstId:D}", ct);
+        Assert.Equal(HttpStatusCode.NotFound, crossAccount.StatusCode);
+        using var queue = await ReadList(admin, "/api/v1/admin/vendor-verifications?status=Pending", ct);
+        var entry = Assert.Single(queue.RootElement.GetProperty("items").EnumerateArray(),
+            x => x.GetProperty("vendorId").GetGuid() == vendorId);
+        using var document = await admin.GetAsync(entry.GetProperty("documentUrl").GetString(), ct);
+        Assert.Equal(HttpStatusCode.OK, document.StatusCode);
+        Assert.Equal(pdf, await document.Content.ReadAsByteArrayAsync(ct));
+        using var rejected = await admin.PostAsJsonAsync(reviewPath,
+            new { decision = "reject", reason = "Please submit the current certificate", submissionId = firstId }, ct);
+        rejected.EnsureSuccessStatusCode();
+        using var status = await ReadList(vendor, vendorPath, ct);
+        Assert.Equal("Rejected", status.RootElement.GetProperty("status").GetString());
+        Assert.Equal("Please submit the current certificate", status.RootElement.GetProperty("reviewReason").GetString());
+
+        using var replacement = Upload();
+        using var resubmitted = await vendor.PostAsync(vendorPath, replacement, ct);
+        Assert.Equal(HttpStatusCode.Created, resubmitted.StatusCode);
+        using var replacementBody = JsonDocument.Parse(await resubmitted.Content.ReadAsStringAsync(ct));
+        var secondId = replacementBody.RootElement.GetProperty("submissionId").GetGuid();
+        Assert.NotEqual(firstId, secondId);
+        using var stale = await admin.PostAsJsonAsync(reviewPath,
+            new { decision = "approve", reason = "Checked documents", submissionId = firstId }, ct);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        using var approved = await admin.PostAsJsonAsync(reviewPath,
+            new { decision = "approve", reason = "Checked corrected certificate", submissionId = secondId }, ct);
+        approved.EnsureSuccessStatusCode();
+        using var approval = JsonDocument.Parse(await approved.Content.ReadAsStringAsync(ct));
+        Assert.True(approval.RootElement.GetProperty("isApproved").GetBoolean());
+        Assert.True(approval.RootElement.GetProperty("isActive").GetBoolean());
+    }
+
+    private sealed class CaptureMail : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("https://api.sendgrid.com/v3/mail/send", request.RequestUri?.AbsoluteUri);
+            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            Requests.Add(await request.Content!.ReadAsStringAsync(ct));
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        }
+    }
 
     [Fact]
     public async Task Staff_permission_grants_only_its_scoped_dashboard_routes()
@@ -79,5 +397,307 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         using var cancel = await client.PostAsJsonAsync($"/api/v1/admin/errands/{Guid.NewGuid():D}/cancel",
             new { reason = "Not authorized by the AnalystAdmin role." }, ct);
         Assert.Equal(HttpStatusCode.Forbidden, cancel.StatusCode);
+        using var vendorDirectory = await client.GetAsync("/api/v1/admin/vendors", ct);
+        using var runnerDirectory = await client.GetAsync("/api/v1/admin/runners", ct);
+        using var manageUser = await client.PutAsJsonAsync($"/api/v1/admin/users/{accountId:D}",
+            new { displayName = "Unauthorized change" }, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, vendorDirectory.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, runnerDirectory.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, manageUser.StatusCode);
+    }
+
+    [Fact]
+    public async Task Admin_can_manage_profiles_and_read_images_from_directories()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var client = app.CreateClient();
+        var (adminId, adminEmail, _) = await Register(client, "customers", ct);
+        var (runnerId, _, _) = await Register(client, "runners", ct);
+        var (customerId, _, customerToken) = await Register(client, "customers", ct);
+        var vendorId = Guid.NewGuid();
+        var errandId = Guid.NewGuid();
+        using (var scope = app.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var admin = await users.FindByIdAsync(adminId.ToString());
+            Assert.NotNull(admin);
+            Assert.True((await users.AddToRoleAsync(admin, "Admin")).Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            db.Vendors.Add(new Vendor(vendorId, customerId, "Pending store", VendorType.Grocery,
+                "1 Market Road", 6.5m, 3.4m, DateTimeOffset.UtcNow));
+            var errand = new Errand(errandId, customerId, "Original errand", ErrandCategory.Custom);
+            errand.AddStop(new ErrandStop(Guid.NewGuid(), 1, StopType.Task, "Original address", new GeoPoint(6.5m, 3.4m), null));
+            db.Errands.Add(errand);
+            await db.SaveChangesAsync(ct);
+        }
+
+        using var login = await client.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = adminEmail, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+
+        // The dashboard validates its session once per API request, including thumbnail requests.
+        var sessionChecks = await Task.WhenAll(Enumerable.Range(0, 25)
+            .Select(_ => client.GetAsync("/api/v1/auth/sessions", ct)));
+        try
+        {
+            Assert.All(sessionChecks, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+        }
+        finally
+        {
+            foreach (var response in sessionChecks) response.Dispose();
+        }
+
+        const string root = "/api/v1/admin";
+        using var editUser = await client.PutAsJsonAsync($"{root}/users/{runnerId:D}", new { displayName = "Edited Runner", bio = "Runner bio" }, ct);
+        editUser.EnsureSuccessStatusCode();
+        string runnerPicture = $"{root}/users/{runnerId:D}/profile-picture";
+        byte[] png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        using var upload = await Upload(client, runnerPicture, "profilePicture", png, ct);
+        upload.EnsureSuccessStatusCode();
+        using var ownUpload = await Upload(client, $"{root}/users/{adminId:D}/profile-picture", "profilePicture", png, ct);
+        ownUpload.EnsureSuccessStatusCode();
+        using var invalid = await Upload(client, runnerPicture, "profilePicture", new byte[8], ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+
+        using var userList = await ReadList(client, $"{root}/users?search=Edited%20Runner", ct);
+        var storedPictureUrl = Assert.Single(userList.RootElement.GetProperty("items").EnumerateArray())
+            .GetProperty("profilePictureUrl").GetString();
+        Assert.Equal(runnerPicture, storedPictureUrl);
+        using var storedPicture = await client.GetAsync(storedPictureUrl, ct);
+        storedPicture.EnsureSuccessStatusCode();
+        Assert.Equal(png, await storedPicture.Content.ReadAsByteArrayAsync(ct));
+        using var runnerList = await ReadList(client, $"{root}/runners?status=Applicant", ct);
+        var runner = Assert.Single(runnerList.RootElement.GetProperty("items").EnumerateArray(), item => item.GetProperty("userId").GetGuid() == runnerId);
+        using var image = await client.GetAsync(runner.GetProperty("profilePictureUrl").GetString(), ct);
+        image.EnsureSuccessStatusCode();
+        Assert.Equal("image/png", image.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(png, await image.Content.ReadAsByteArrayAsync(ct));
+
+        using var editVendor = await client.PutAsJsonAsync($"{root}/vendors/{vendorId:D}", new
+        {
+            name = "Updated store", type = "Grocery", address = "2 Market Road", latitude = 6.5m, longitude = 3.4m, isActive = false
+        }, ct);
+        editVendor.EnsureSuccessStatusCode();
+        foreach (var kind in new[] { "logo", "banner" })
+        {
+            using var brandUpload = await Upload(client, $"{root}/vendors/{vendorId:D}/{kind}", "image", png, ct);
+            brandUpload.EnsureSuccessStatusCode();
+        }
+        using var vendorList = await ReadList(client, $"{root}/vendors?approved=false", ct);
+        var vendor = Assert.Single(vendorList.RootElement.GetProperty("items").EnumerateArray(), item => item.GetProperty("id").GetGuid() == vendorId);
+        Assert.Equal("Updated store", vendor.GetProperty("name").GetString());
+        using var logo = await client.GetAsync(vendor.GetProperty("logoUrl").GetString(), ct);
+        logo.EnsureSuccessStatusCode();
+        Assert.Equal(png, await logo.Content.ReadAsByteArrayAsync(ct));
+        using var banner = await client.GetAsync(vendor.GetProperty("bannerUrl").GetString(), ct);
+        banner.EnsureSuccessStatusCode();
+        using var allUsers = await ReadList(client, $"{root}/users?pageSize=100", ct);
+        var vendorUser = Assert.Single(allUsers.RootElement.GetProperty("items").EnumerateArray(),
+            item => item.GetProperty("id").GetGuid() == customerId);
+        Assert.Equal(JsonValueKind.Null, vendorUser.GetProperty("profilePictureUpdatedAt").ValueKind);
+        var vendorPictureUrl = vendorUser.GetProperty("profilePictureUrl").GetString();
+        Assert.Equal($"{root}/users/{customerId:D}/profile-picture", vendorPictureUrl);
+        using var vendorPicture = await client.GetAsync(vendorPictureUrl, ct);
+        vendorPicture.EnsureSuccessStatusCode();
+        Assert.Equal(png, await vendorPicture.Content.ReadAsByteArrayAsync(ct));
+
+        using var removePicture = await client.DeleteAsync(runnerPicture, ct);
+        Assert.Equal(HttpStatusCode.NoContent, removePicture.StatusCode);
+        using var defaultPicture = await client.GetAsync(runnerPicture, ct);
+        defaultPicture.EnsureSuccessStatusCode();
+        Assert.Equal("image/png", defaultPicture.Content.Headers.ContentType?.MediaType);
+        var defaultBytes = await defaultPicture.Content.ReadAsByteArrayAsync(ct);
+        Assert.True(defaultBytes.Length > png.Length);
+        Assert.Equal(png, defaultBytes[..png.Length]);
+        using var missing = await client.GetAsync($"{root}/users/{Guid.NewGuid():D}/profile-picture", ct);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+
+        using var editErrand = await client.PutAsJsonAsync($"{root}/errands/{errandId:D}", new
+        {
+            title = "Updated errand", category = "Custom",
+            stops = new[] { new { sequence = 1, type = "Task", address = "1 Market Road", latitude = 6.5m, longitude = 3.4m } }
+        }, ct);
+        Assert.True(editErrand.IsSuccessStatusCode, await editErrand.Content.ReadAsStringAsync(ct));
+        using var customer = app.CreateClient();
+        customer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", customerToken);
+        using var savedErrand = await ReadList(customer, $"/api/v1/errands/{errandId:D}", ct);
+        Assert.Equal("1 Market Road", Assert.Single(savedErrand.RootElement.GetProperty("stops").EnumerateArray())
+            .GetProperty("address").GetString());
+        using var deleteErrand = await DeleteWithReason(client, $"{root}/errands/{errandId:D}", ct);
+        Assert.Equal(HttpStatusCode.NoContent, deleteErrand.StatusCode);
+        using var missingErrand = await client.GetAsync($"{root}/errands/{errandId:D}", ct);
+        Assert.Equal(HttpStatusCode.NotFound, missingErrand.StatusCode);
+
+        using var deleteVendor = await DeleteWithReason(client, $"{root}/vendors/{vendorId:D}", ct);
+        Assert.Equal(HttpStatusCode.NoContent, deleteVendor.StatusCode);
+        using var deleteUser = await DeleteWithReason(client, $"{root}/users/{customerId:D}", ct);
+        Assert.Equal(HttpStatusCode.NoContent, deleteUser.StatusCode);
+        using var audit = await ReadList(client, $"{root}/audit", ct);
+        Assert.Contains(audit.RootElement.GetProperty("items").EnumerateArray(), item => item.GetProperty("action").GetString() == "user.delete");
+        Assert.Contains(audit.RootElement.GetProperty("items").EnumerateArray(), item => item.GetProperty("action").GetString() == "vendor.delete");
+
+        using var me = await customer.GetAsync("/api/v1/auth/me", ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, me.StatusCode);
+    }
+
+    private static async Task<(Guid Id, string Email, string Token)> Register(HttpClient client, string role, CancellationToken ct)
+    {
+        var email = $"{Guid.NewGuid():N}@example.com";
+        using var registration = await client.PostAsJsonAsync($"/api/v1/auth/{role}/register", new
+        {
+            displayName = "Admin directory test", email, password = "ValidPass123"
+        }, ct);
+        registration.EnsureSuccessStatusCode();
+        using var response = JsonDocument.Parse(await registration.Content.ReadAsStringAsync(ct));
+        return (response.RootElement.GetProperty("account").GetProperty("id").GetGuid(), email,
+            response.RootElement.GetProperty("accessToken").GetString()!);
+    }
+
+    [Fact]
+    public async Task Vendor_inbox_includes_unread_items_and_admin_feed_only_shows_operational_events()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = app.CreateClient();
+        using var vendor = app.CreateClient();
+        var (adminId, adminEmail, _) = await Register(admin, "customers", ct);
+        var (vendorId, _, vendorToken) = await Register(vendor, "vendors", ct);
+        var errandId = Guid.NewGuid();
+        var placedId = Guid.NewGuid();
+        var paymentId = Guid.NewGuid();
+        var privateId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        using (var scope = app.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var adminUser = await users.FindByIdAsync(adminId.ToString());
+            Assert.NotNull(adminUser);
+            Assert.True((await users.AddToRoleAsync(adminUser, "Admin")).Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            db.Notifications.AddRange(
+                new UserNotification(placedId, vendorId, NotificationType.System, "New marketplace order", "An order was placed.", errandId, now),
+                new UserNotification(privateId, vendorId, NotificationType.System, "Your delivery confirmation code", "Secret delivery code", errandId, now),
+                new UserNotification(paymentId, adminId, NotificationType.Payment, "Payment confirmed", "Private payment details", errandId, now));
+            db.Errands.Add(new Errand(errandId, adminId, "A marketplace errand", ErrandCategory.Grocery));
+            db.Vendors.Add(new Vendor(Guid.NewGuid(), vendorId, "Test store", VendorType.Grocery, "Market Road", 6.5m, 3.4m, now));
+            db.ErrandDisputes.Add(new ErrandDispute(Guid.NewGuid(), errandId, adminId, ErrandStatus.PendingPayment, "Private dispute notes", now));
+            await db.SaveChangesAsync(ct);
+        }
+
+        vendor.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", vendorToken);
+        using var inbox = await ReadList(vendor, "/api/v1/notifications?unreadOnly=false&page=1&pageSize=20", ct);
+        Assert.Equal(2, inbox.RootElement.GetProperty("totalCount").GetInt32());
+        Assert.Equal(2, inbox.RootElement.GetProperty("unreadCount").GetInt32());
+        Assert.Contains(inbox.RootElement.GetProperty("items").EnumerateArray(), x => x.GetProperty("id").GetGuid() == placedId);
+        using var read = await vendor.PostAsync($"/api/v1/notifications/{placedId:D}/read", null, ct);
+        Assert.Equal(HttpStatusCode.NoContent, read.StatusCode);
+        using var unread = await ReadList(vendor, "/api/v1/notifications?unreadOnly=true&page=1&pageSize=20", ct);
+        Assert.Equal(privateId, Assert.Single(unread.RootElement.GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
+
+        const string path = "/api/v1/admin/notifications";
+        using var forbidden = await vendor.GetAsync(path, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using var login = await admin.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = adminEmail, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+
+        using var feed = await ReadList(admin, path, ct);
+        Assert.Equal(4, feed.RootElement.GetProperty("totalCount").GetInt32());
+        Assert.DoesNotContain("Secret delivery code", feed.RootElement.GetRawText());
+        Assert.DoesNotContain("Private payment details", feed.RootElement.GetRawText());
+        using var filtered = await ReadList(admin, $"{path}?category=Payment&pageSize=1", ct);
+        Assert.Equal(paymentId, Assert.Single(filtered.RootElement.GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
+        using var details = await ReadList(admin, $"{path}/{placedId:D}", ct);
+        Assert.Equal(errandId, details.RootElement.GetProperty("errandId").GetGuid());
+        using var missing = await admin.GetAsync($"{path}/{privateId:D}", ct);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+    }
+
+    private static async Task<HttpResponseMessage> Upload(HttpClient client, string url, string field, byte[] bytes, CancellationToken ct)
+    {
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(bytes), field, "image.png");
+        return await client.PutAsync(url, form, ct);
+    }
+
+    [Fact]
+    public async Task Admin_can_disable_and_enable_an_account_and_old_sessions_stay_revoked()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var admin = app.CreateClient();
+        using var customer = app.CreateClient();
+        var (adminId, adminEmail, _) = await Register(admin, "customers", ct);
+        var (customerId, customerEmail, customerToken) = await Register(customer, "customers", ct);
+        var now = DateTimeOffset.UtcNow;
+        const string refreshToken = "integration-test-refresh-token";
+        using (var scope = app.Services.CreateScope())
+        {
+            await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var adminUser = await users.FindByIdAsync(adminId.ToString());
+            Assert.NotNull(adminUser);
+            Assert.True((await users.AddToRoleAsync(adminUser, "Admin")).Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            db.AdminAuditEvents.Add(new AdminAuditEvent(Guid.NewGuid(), adminId, "test.ip", "user", customerId.ToString(), "Local audit event", "::1", now));
+            db.AccountSessions.Add(new AccountSession(Guid.NewGuid(), customerId, JwtTokenIssuer.Hash(refreshToken),
+                "Test", "Web", "Test", "::1", now, now.AddDays(1)));
+            await db.SaveChangesAsync(ct);
+        }
+
+        using var login = await admin.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = adminEmail, password = "ValidPass123" }, ct);
+        login.EnsureSuccessStatusCode();
+        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
+        admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        customer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", customerToken);
+
+        using var sessions = await ReadList(customer, "/api/v1/auth/sessions", ct);
+        Assert.Contains(sessions.RootElement.EnumerateArray(), x => x.GetProperty("ipAddress").GetString() == "127.0.0.1");
+        using var disableSelf = await admin.PutAsJsonAsync($"/api/v1/admin/users/{adminId:D}", new { isDisabled = true }, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, disableSelf.StatusCode);
+
+        var path = $"/api/v1/admin/users/{customerId:D}";
+        using var disabled = await admin.PutAsJsonAsync(path, new { isDisabled = true, reason = "Account investigation" }, ct);
+        disabled.EnsureSuccessStatusCode();
+        using var disabledAccount = JsonDocument.Parse(await disabled.Content.ReadAsStringAsync(ct));
+        Assert.True(disabledAccount.RootElement.GetProperty("isDisabled").GetBoolean());
+        Assert.Equal("Admin directory test", disabledAccount.RootElement.GetProperty("displayName").GetString());
+        using var directory = await ReadList(admin, $"/api/v1/admin/users?search={customerEmail}", ct);
+        Assert.True(Assert.Single(directory.RootElement.GetProperty("items").EnumerateArray()).GetProperty("isDisabled").GetBoolean());
+        using var blocked = await customer.GetAsync("/api/v1/auth/me", ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, blocked.StatusCode);
+        using var blockedLogin = await customer.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = customerEmail, password = "ValidPass123" }, ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, blockedLogin.StatusCode);
+
+        using var enabled = await admin.PutAsJsonAsync(path, new { isDisabled = false }, ct);
+        enabled.EnsureSuccessStatusCode();
+        using var stale = await customer.GetAsync("/api/v1/auth/me", ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+        using var staleRefresh = await customer.PostAsJsonAsync("/api/v1/auth/refresh", new { refreshToken }, ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, staleRefresh.StatusCode);
+        using var freshLogin = await customer.PostAsJsonAsync("/api/v1/auth/login", new { emailOrPhone = customerEmail, password = "ValidPass123" }, ct);
+        Assert.Equal(HttpStatusCode.OK, freshLogin.StatusCode);
+
+        using var audit = await ReadList(admin, "/api/v1/admin/audit", ct);
+        var items = audit.RootElement.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Contains(items, x => x.GetProperty("action").GetString() == "user.disable");
+        Assert.Contains(items, x => x.GetProperty("action").GetString() == "user.enable");
+        Assert.Equal("127.0.0.1", Assert.Single(items, x => x.GetProperty("action").GetString() == "test.ip").GetProperty("ipAddress").GetString());
+    }
+
+    private static async Task<HttpResponseMessage> DeleteWithReason(HttpClient client, string url, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Delete, url) { Content = JsonContent.Create(new { reason = "Requested by account owner." }) };
+        return await client.SendAsync(request, ct);
+    }
+
+    private static async Task<JsonDocument> ReadList(HttpClient client, string url, CancellationToken ct)
+    {
+        using var response = await client.GetAsync(url, ct);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        Assert.True(response.IsSuccessStatusCode, $"GET {url} returned {response.StatusCode}: {body}");
+        return JsonDocument.Parse(body);
     }
 }

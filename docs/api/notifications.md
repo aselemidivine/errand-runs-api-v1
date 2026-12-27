@@ -6,7 +6,7 @@ All endpoints require `Authorization: Bearer <access-token>`. Notifications are 
 
 `GET /api/v1/notifications?unreadOnly=false&page=1&pageSize=20`
 
-This endpoint has **no request body**. `unreadOnly` is optional; `page` starts at 1; `pageSize` is capped by the service. The response includes notification items and inbox counts.
+This endpoint has **no request body**. Set `unreadOnly=true` to list unread items. Set it to `false` or omit it to list both read and unread items. `page` starts at 1 and `pageSize` is capped at 100. `totalCount` counts matching items and `unreadCount` counts unread items across the caller's inbox.
 
 ## Mark one notification read
 
