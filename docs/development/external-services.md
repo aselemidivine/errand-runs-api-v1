@@ -8,13 +8,27 @@ Copy `.env.example` to `.env` for local development. Docker Compose translates t
 | Approximate IP location | ipapi.co | `IpGeolocation` | optional city-level onboarding hint |
 | Payments and payouts | Paystack | `ExternalServices:Paystack` | checkout, server verification, bank list/transfers, signed webhooks |
 | User authentication | Google OpenID Connect | `GoogleAuthentication` | customer/runner registration and sign-in with a verified Google ID token |
-| Email | SendGrid | `ExternalServices:SendGrid` | verification, receipts, security and status notices |
+| Email | SendGrid | `ExternalServices:SendGrid` | admin communications and password recovery |
 | SMS/OTP | Termii | `ExternalServices:Termii` | Nigerian SMS OTP and time-sensitive notifications |
 | KYC | Smile Identity | `ExternalServices:SmileIdentity` | runner identity checks and signed callbacks |
 | Private files | Azure Blob Storage | `ExternalServices:AzureBlobStorage` | KYC, prescriptions, receipts and delivery proof |
 | Push | Firebase Cloud Messaging | `ExternalServices:Firebase` | runner/customer mobile notifications |
 | Telemetry | OTLP-compatible collector | `ExternalServices:OpenTelemetry` | traces and metrics export |
 
+### Firebase service account for local setup
+
+In Firebase Console, open **Project settings → Service accounts** and choose **Generate new private key**. Save the JSON privately and use its `project_id` for `FIREBASE_PROJECT_ID`. This PowerShell command reads the downloaded file and assigns its Base64 value to the current server shell without printing it.
+
+```powershell
+$env:FIREBASE_SERVICE_ACCOUNT_JSON_BASE64 = [Convert]::ToBase64String(
+    [IO.File]::ReadAllBytes('C:\private\firebase-adminsdk.json'))
+```
+
+Base64 preserves the private key in a single line. Treat it as a server secret. `FIREBASE_ENABLED`, `FIREBASE_PROJECT_ID`, and `FIREBASE_SERVICE_ACCOUNT_JSON_BASE64` are bound to the API configuration. The FCM sender and mobile device registration still need to be wired up before this results in push delivery. [Firebase Admin setup](https://firebase.google.com/docs/admin/setup)
+
+### SendGrid email delivery
+
+Set `SENDGRID_ENABLED=true`, `SENDGRID_API_KEY`, and `SENDGRID_FROM_EMAIL` on the API server. Give the key Mail Send permission and use a verified sender address. `SENDGRID_FROM_NAME` controls the display name. Restart the API after changing these settings. The admin communications endpoint sends to the selected accounts. With SendGrid enabled, `POST /api/v1/auth/forgot-password` sends the reset token to the account email and returns `202`. [SendGrid API keys](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys) · [Sender identity](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/sender-identity)
 All integrations are disabled by default. Set the provider's `Enabled` value to `true` only after supplying its required credentials. Startup validation rejects enabled but incomplete configurations.
 
 For Google sign-in, create a separate OAuth client in Google Cloud for every platform you ship. Configure the consent screen and request only `openid`, `email`, and `profile`. Put the resulting client IDs—not client secrets—in the backend configuration:

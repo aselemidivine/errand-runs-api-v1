@@ -12,6 +12,7 @@ public interface IVendorMarketplaceRepository
     Task<VendorProduct?> FindProduct(Guid id,CancellationToken ct);Task<IReadOnlyList<VendorProduct>> ListProducts(Guid vendorId,bool publicOnly,int skip,int take,CancellationToken ct);Task<int> CountProducts(Guid vendorId,bool publicOnly,CancellationToken ct);
     Task<IReadOnlyList<TopRankedProduct>> TopRanked(VendorType? type,string? department,int limit,DateTimeOffset since,CancellationToken ct);
     Task<VendorOrder?> FindOrder(Guid id,CancellationToken ct);Task<bool> HasOrderForErrand(Guid errandId,CancellationToken ct);Task<Guid?> FindVendorOwnerForErrand(Guid errandId,CancellationToken ct);Task<IReadOnlyList<VendorOrder>> ListOrders(Guid id,bool vendor,int skip,int take,CancellationToken ct);Task<int> CountOrders(Guid id,bool vendor,CancellationToken ct);
+    Task<VendorOrder?> FindOrderForErrand(Guid errandId, CancellationToken ct);
     Task<VendorAnalytics> Analytics(Guid vendorId,CancellationToken ct);void AddVendor(Vendor value);void AddProduct(VendorProduct value);void RemoveProduct(VendorProduct value);void AddOrder(VendorOrder value);Task Save(CancellationToken ct);
 }
 public sealed record CreateVendor(string Name,VendorType Type,string Address,decimal Latitude,decimal Longitude);
@@ -117,6 +118,8 @@ public sealed class VendorMarketplaceService(IVendorMarketplaceRepository reposi
         var vendor=await Mine(ct);
         var order=await repository.FindOrder(id,ct)??throw new KeyNotFoundException("Order not found.");
         if(order.VendorId!=vendor.Id)throw new UnauthorizedAccessException();
+        if (request.Status == VendorOrderStatus.Cancelled && order.WalletCreditedAt is not null)
+            throw new DomainException("A settled order cannot be cancelled.");
         order.ChangeStatus(request.Status,clock.UtcNow);
         await repository.Save(ct);
 

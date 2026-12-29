@@ -32,6 +32,9 @@ public static class LocalDotEnvConfiguration
         Apply(configuration, values, "ExternalServices:SendGrid:ApiKey", "SENDGRID_API_KEY");
         Apply(configuration, values, "ExternalServices:SendGrid:FromEmail", "SENDGRID_FROM_EMAIL");
         Apply(configuration, values, "ExternalServices:SendGrid:FromName", "SENDGRID_FROM_NAME");
+        Apply(configuration, values, "ExternalServices:Firebase:Enabled", "FIREBASE_ENABLED");
+        Apply(configuration, values, "ExternalServices:Firebase:ProjectId", "FIREBASE_PROJECT_ID");
+        Apply(configuration, values, "ExternalServices:Firebase:ServiceAccountJsonBase64", "FIREBASE_SERVICE_ACCOUNT_JSON_BASE64");
         Apply(configuration, values, "MobileApp:PaymentRedirectUrl", "MOBILE_APP_PAYMENT_REDIRECT_URL");
         // Remove this value when the automatic test verification is no longer needed.
         Apply(configuration, values, "Testing:AutoVerifyRunnerEmail", "TEST_AUTO_VERIFY_RUNNER_EMAIL");

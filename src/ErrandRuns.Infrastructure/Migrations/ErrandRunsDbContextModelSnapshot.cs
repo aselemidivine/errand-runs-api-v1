@@ -382,6 +382,10 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasMaxLength(40)
                         .HasColumnType("nvarchar(40)");
 
+                    b.Property<string>("ProviderEnvironment")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
                     b.Property<string>("ProviderReference")
                         .IsRequired()
                         .HasMaxLength(160)
@@ -1135,6 +1139,11 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("nvarchar(1000)");
 
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
                     b.Property<int>("Status")
                         .HasColumnType("int");
 
@@ -1148,6 +1157,9 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.Property<Guid>("VendorId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<DateTimeOffset?>("WalletCreditedAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.HasKey("Id");
 
                     b.HasIndex("ErrandId")
@@ -1158,6 +1170,48 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.HasIndex("VendorId", "CreatedAt");
 
                     b.ToTable("VendorOrders", "marketplace");
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorPayoutAccount", b =>
+                {
+                    b.Property<Guid>("VendorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("AccountName")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("nvarchar(160)");
+
+                    b.Property<string>("AccountNumberLast4")
+                        .IsRequired()
+                        .HasMaxLength(4)
+                        .HasColumnType("nvarchar(4)");
+
+                    b.Property<string>("BankCode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
+
+                    b.Property<string>("BankName")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<string>("Environment")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("RecipientCode")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.HasKey("VendorId");
+
+                    b.ToTable("VendorPayoutAccounts", "payments");
                 });
 
             modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorProduct", b =>
@@ -1340,6 +1394,66 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.HasIndex("Status", "SubmittedAt");
 
                     b.ToTable("VendorVerifications", "marketplace");
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorWithdrawal", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<string>("Environment")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<string>("IdempotencyKey")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<string>("RecipientCode")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<string>("Reference")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("nvarchar(80)");
+
+                    b.Property<DateTimeOffset>("RequestedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("VendorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Reference")
+                        .IsUnique();
+
+                    b.HasIndex("VendorId", "IdempotencyKey")
+                        .IsUnique();
+
+                    b.HasIndex("VendorId", "Environment", "Status");
+
+                    b.ToTable("VendorWithdrawals", "payments");
                 });
 
             modelBuilder.Entity("ErrandRuns.Infrastructure.Identity.ApplicationUser", b =>
@@ -1934,6 +2048,15 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.Navigation("Items");
                 });
 
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorPayoutAccount", b =>
+                {
+                    b.HasOne("ErrandRuns.Domain.Vendors.Vendor", null)
+                        .WithOne()
+                        .HasForeignKey("ErrandRuns.Domain.Vendors.VendorPayoutAccount", "VendorId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorProduct", b =>
                 {
                     b.HasOne("ErrandRuns.Domain.Vendors.Vendor", null)
@@ -1964,6 +2087,15 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .WithOne()
                         .HasForeignKey("ErrandRuns.Domain.Vendors.VendorVerification", "VendorId")
                         .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Vendors.VendorWithdrawal", b =>
+                {
+                    b.HasOne("ErrandRuns.Domain.Vendors.Vendor", null)
+                        .WithMany()
+                        .HasForeignKey("VendorId")
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });
 

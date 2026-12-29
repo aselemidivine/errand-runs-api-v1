@@ -5,6 +5,7 @@ using ErrandRuns.Domain.Payments;
 using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Users;
 using ErrandRuns.Domain.Vendors;
+using System.Text.Json.Serialization;
 namespace ErrandRuns.Application;
 
 public interface IErrandRepository
@@ -141,7 +142,7 @@ public sealed record DeleteAccountRequest(string CurrentPassword);
 public sealed record UpdateAccount(string DisplayName, string? PhoneNumber, string? Bio);
 public sealed record ForgotPassword(string Email);
 public sealed record ResetPassword(string Email, string Token, string NewPassword);
-public sealed record PasswordResetTicket(string Token);
+public sealed record PasswordResetTicket(string Token, [property: JsonIgnore] string Email);
 public sealed record PhoneVerificationChallengeDetails(
     Guid ChallengeId,
     string MaskedPhoneNumber,
@@ -207,7 +208,8 @@ public sealed record PaymentVerification(
     string Reference,
     string Status,
     decimal Amount,
-    string Currency)
+    string Currency,
+    string? ProviderEnvironment = null)
 {
     public bool Succeeded => Status.Equals("success", StringComparison.OrdinalIgnoreCase);
     public bool IsFinalFailure => Status is "failed" or "abandoned" or "reversed";
@@ -489,6 +491,11 @@ public sealed class ErrandService(IErrandRepository errands, IRunnerRepository r
     }
     private async Task CreditCompletedErrand(Errand e, CancellationToken ct)
     {
+        if (marketplace is not null && await marketplace.FindOrderForErrand(e.Id, ct) is { } order)
+        {
+            var payment = payments is null ? null : await payments.FindCurrentForErrand(e.Id, ct);
+            order.CreditWallet(e, payment, clock.UtcNow);
+        }
         if (e.RunnerId is Guid runnerId)
         {
             var runner = await runners.Find(runnerId, ct) ?? throw new KeyNotFoundException("Runner not found.");

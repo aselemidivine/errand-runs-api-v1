@@ -285,8 +285,8 @@ public sealed class IdentityAuthenticationService(
     {
         if (string.IsNullOrWhiteSpace(request.Email)) return null;
         var user = await users.FindByEmailAsync(request.Email.Trim());
-        if (user is null) return null;
-        return new PasswordResetTicket(await users.GeneratePasswordResetTokenAsync(user));
+        if (user?.Email is not { Length: > 0 } email) return null;
+        return new PasswordResetTicket(await users.GeneratePasswordResetTokenAsync(user), email);
     }
 
     public async Task<AuthenticationResult> ResetPassword(ResetPassword request, CancellationToken ct)

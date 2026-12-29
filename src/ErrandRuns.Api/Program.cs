@@ -122,6 +122,7 @@ builder.Services.AddScoped<RunnerVerificationService>();
 builder.Services.AddScoped<RunnerOfferService>();
 builder.Services.AddScoped<CustomerRunnerDiscoveryService>();
 builder.Services.AddScoped<RunnerFinanceService>();
+builder.Services.AddScoped<VendorWithdrawalService>();
 builder.Services.AddScoped<CustomerPaymentService>();
 builder.Services.AddScoped<NotificationService>();
 builder.Services.AddScoped<INotificationPublisher>(provider=>provider.GetRequiredService<NotificationService>());
@@ -143,16 +144,19 @@ if (paystackEnabled)
 {
     builder.Services.AddScoped<IPaymentGateway, PaystackPaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, PaystackPayoutGateway>();
+    builder.Services.AddScoped<IVendorTransferGateway, PaystackPayoutGateway>();
 }
 else if (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Testing"))
 {
     builder.Services.AddScoped<IPaymentGateway, DevelopmentPaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, DevelopmentPayoutGateway>();
+    builder.Services.AddScoped<IVendorTransferGateway, DevelopmentPayoutGateway>();
 }
 else
 {
     builder.Services.AddScoped<IPaymentGateway, UnavailablePaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, UnavailablePayoutGateway>();
+    builder.Services.AddScoped<IVendorTransferGateway, UnavailablePayoutGateway>();
 }
 
 var termiiEnabled = builder.Configuration.GetValue<bool>("ExternalServices:Termii:Enabled");
@@ -526,6 +530,7 @@ app.MapPost("/api/v1/payments/webhooks/paystack", async (
         HttpRequest request,
         IConfiguration configuration,
         RunnerFinanceService finance,
+        VendorWithdrawalService vendorWithdrawals,
         CustomerPaymentService customerPayments,
         CancellationToken ct) =>
     {
@@ -547,13 +552,23 @@ app.MapPost("/api/v1/payments/webhooks/paystack", async (
         if (!CryptographicOperations.FixedTimeEquals(expected, supplied)) return Results.Unauthorized();
         using var document = JsonDocument.Parse(body);
         var eventName = document.RootElement.GetProperty("event").GetString();
-        var reference = document.RootElement.GetProperty("data").GetProperty("reference").GetString();
+        var data = document.RootElement.GetProperty("data");
+        var reference = data.GetProperty("reference").GetString();
         if (!string.IsNullOrWhiteSpace(reference))
         {
             if (eventName == "charge.success")
                 await customerPayments.ReconcileSuccessfulCharge(reference, ct);
             else if (eventName is "transfer.success" or "transfer.failed" or "transfer.reversed")
-                await finance.ReconcilePayout(reference, eventName[9..], ct);
+            {
+                if (reference.StartsWith("vendor-payout-", StringComparison.Ordinal))
+                {
+                    if (data.TryGetProperty("amount", out var amount) && amount.TryGetDecimal(out var subunits) &&
+                        data.TryGetProperty("domain", out var mode) && mode.ValueKind == JsonValueKind.String &&
+                        data.TryGetProperty("currency", out var currency) && currency.ValueKind == JsonValueKind.String)
+                        await vendorWithdrawals.ReconcileWebhook(reference, eventName[9..], mode.GetString(), subunits / 100m, currency.GetString(), ct);
+                }
+                else await finance.ReconcilePayout(reference, eventName[9..], ct);
+            }
         }
         return Results.Ok();
     })
@@ -945,30 +960,40 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .RequireAuthorization();
 
-// Start password recovery. Production delivery will use the configured email provider.
+// Start password recovery using the configured email provider.
 auth.MapPost(
         "/forgot-password",
         async (
             ForgotPassword request,
             IAuthenticationService accounts,
+            IAdminEmailSender email,
             IHostEnvironment environment,
+            ILogger<Program> logger,
             CancellationToken ct) =>
         {
             var ticket = await accounts.CreatePasswordReset(request, ct);
+            if (ticket is null) return Results.Accepted();
+            if (!email.IsEnabled) return environment.IsDevelopment() ? Results.Ok(ticket) : Results.Accepted();
 
-            // Never disclose whether an email exists. The token is returned only in
-            // Development so the flow can be tested before an email adapter is enabled.
-            return environment.IsDevelopment() && ticket is not null
-                ? Results.Ok(ticket)
-                : Results.Accepted();
+            try
+            {
+                await email.Send([ticket.Email], "Reset your ErrandRuns password",
+                    $"Enter this reset token in ErrandRuns to choose a new password:\n\n{ticket.Token}\n\nIf you did not request a reset, you can ignore this email.", ct);
+            }
+            catch (ExternalServiceException error)
+            {
+                logger.LogWarning("Password reset email provider returned status {StatusCode}.", error.StatusCode);
+            }
+            return Results.Accepted();
         })
     .WithSummary("Request a password reset")
     .WithDescription(
-        "Always returns success to prevent account enumeration. In Development, " +
+        "Sends the reset token to the account email when email delivery is enabled. In Development with email disabled, " +
         "an existing account's reset token is returned for local API testing.")
     .Produces<PasswordResetTicket>()
     .Produces(StatusCodes.Status202Accepted)
-    .AllowAnonymous();
+    .AllowAnonymous()
+    .RequireRateLimiting("sensitive");
 
 // Complete password recovery using the one-time Identity token.
 auth.MapPost(
@@ -1523,6 +1548,7 @@ marketplace.MapDelete("/wishlist/{productId:guid}",async(Guid productId,Marketpl
 var vendorDashboard=app.MapGroup("/api/v1/vendors/me").WithTags("Vendor dashboard")
     .RequireAuthorization(policy=>policy.RequireRole("Vendor"));
 VendorVerificationEndpoints.MapVendor(vendorDashboard);
+VendorFinanceEndpoints.Map(vendorDashboard);
 vendorDashboard.MapDelete("/account",async([FromBody] DeleteAccountRequest request,ICurrentUser current,IAuthenticationService accounts,CancellationToken ct)=>
     {await accounts.DeleteAccount(current.UserId,request,ct);return Results.NoContent();})
     .WithSummary("Delete the signed-in vendor account")

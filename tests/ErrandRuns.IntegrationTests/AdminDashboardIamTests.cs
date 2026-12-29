@@ -14,6 +14,7 @@ using ErrandRuns.Domain.Vendors;
 using ErrandRuns.Infrastructure;
 using ErrandRuns.Infrastructure.Identity;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -204,6 +205,120 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
     }
 
     [Fact]
+    public async Task Vendor_wallet_credits_the_paid_subtotal_once_after_delivery_and_masks_bank_details()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var vendorClient = app.CreateClient();
+        using var customer = app.CreateClient();
+        var (vendorOwnerId, _, vendorToken) = await Register(vendorClient, "vendors", ct);
+        var (customerId, _, customerToken) = await Register(customer, "customers", ct);
+        var (runnerId, _, _) = await Register(customer, "runners", ct);
+        vendorClient.DefaultRequestHeaders.Authorization = new("Bearer", vendorToken);
+        customer.DefaultRequestHeaders.Authorization = new("Bearer", customerToken);
+
+        var errandId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            var vendor = new Vendor(Guid.NewGuid(), vendorOwnerId, "Wallet Store", VendorType.Grocery, "Market Road", 6.5m, 3.4m, now);
+            vendor.Review(true, now);
+            db.Vendors.Add(vendor);
+            db.VendorOrders.Add(new VendorOrder(Guid.NewGuid(), vendor.Id, customerId, errandId, "Market Road", 6.5m, 3.4m, 8000m, 2000m, null, now));
+            var cancelledErrand = new Errand(Guid.NewGuid(), customerId, "Unpaid marketplace order", ErrandCategory.Grocery);
+            cancelledErrand.Cancel(customerId);
+            db.Errands.Add(cancelledErrand);
+            var unpaidOrder = new VendorOrder(Guid.NewGuid(), vendor.Id, customerId, cancelledErrand.Id, "Market Road", 6.5m, 3.4m, 50000m, 5100m, null, now);
+            unpaidOrder.ChangeStatus(VendorOrderStatus.Accepted, now);
+            unpaidOrder.ChangeStatus(VendorOrderStatus.Preparing, now);
+            unpaidOrder.ChangeStatus(VendorOrderStatus.ReadyForPickup, now);
+            unpaidOrder.ChangeStatus(VendorOrderStatus.Completed, now);
+            db.VendorOrders.Add(unpaidOrder);
+            var stopId = Guid.NewGuid();
+            var errand = new Errand(errandId, customerId, "Wallet order", ErrandCategory.Grocery);
+            errand.AddStop(new ErrandStop(stopId, 1, StopType.Delivery, "Market Road", new GeoPoint(6.5m, 3.4m), null));
+            errand.RequestEstimate();
+            errand.SetEstimate(new Money(2000m), new Money(8000m));
+            errand.ConfirmPayment();
+            errand.BeginMatching();
+            errand.AssignRunner(runnerId);
+            errand.Accept(runnerId);
+            errand.StartJourney(runnerId);
+            errand.StartStop(runnerId, stopId);
+            errand.CompleteStop(runnerId, stopId, now);
+            db.Errands.Add(errand);
+            var runner = db.Runners.Single(x => x.UserId == runnerId);
+            runner.SubmitVerification();
+            runner.Approve();
+            runner.SetAvailable(true);
+            runner.Assign();
+            var payment = new ErrandRuns.Domain.Payments.Payment(Guid.NewGuid(), errandId, customerId, new Money(10000m), Guid.NewGuid().ToString("N"), now);
+            payment.SetProviderIntent("Development", "card", "tx-wallet", null, null, now);
+            payment.Confirm("tx-wallet", now);
+            db.Payments.Add(payment);
+            await db.SaveChangesAsync(ct);
+        }
+
+        const string vendorRoot = "/api/v1/vendors/me";
+        using var banks = await ReadList(vendorClient, $"{vendorRoot}/payout-banks", ct);
+        Assert.Contains(banks.RootElement.EnumerateArray(), x => x.GetProperty("code").GetString() == "044");
+        using var bank = await vendorClient.PutAsJsonAsync($"{vendorRoot}/payout-account",
+            new { bankCode = "044", accountNumber = "0123456789" }, ct);
+        bank.EnsureSuccessStatusCode();
+        using var bankDetails = await ReadList(vendorClient, $"{vendorRoot}/payout-account", ct);
+        Assert.Equal("******6789", bankDetails.RootElement.GetProperty("maskedAccountNumber").GetString());
+        Assert.False(bankDetails.RootElement.TryGetProperty("recipientCode", out _));
+
+        using var before = await ReadList(vendorClient, $"{vendorRoot}/wallet", ct);
+        Assert.Equal(0m, before.RootElement.GetProperty("availableBalance").GetProperty("amount").GetDecimal());
+        using var analyticsBefore = await ReadList(vendorClient, $"{vendorRoot}/analytics", ct);
+        Assert.Equal(2, analyticsBefore.RootElement.GetProperty("orderCount").GetInt32());
+        Assert.Equal(0, analyticsBefore.RootElement.GetProperty("completedOrderCount").GetInt32());
+        Assert.Equal(0m, analyticsBefore.RootElement.GetProperty("grossRevenue").GetDecimal());
+        var completion = $"/api/v1/errands/{errandId:D}/confirm-completion";
+        using var completed = await customer.PostAsync(completion, null, ct);
+        completed.EnsureSuccessStatusCode();
+        using var duplicate = await customer.PostAsync(completion, null, ct);
+        Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+        using var wallet = await ReadList(vendorClient, $"{vendorRoot}/wallet", ct);
+        Assert.Equal(8000m, wallet.RootElement.GetProperty("availableBalance").GetProperty("amount").GetDecimal());
+        var entry = Assert.Single(wallet.RootElement.GetProperty("transactions").EnumerateArray());
+        Assert.Equal(10000m, entry.GetProperty("grossAmount").GetDecimal());
+        Assert.Equal(2000m, entry.GetProperty("serviceFee").GetDecimal());
+        Assert.Equal(8000m, entry.GetProperty("netAmount").GetDecimal());
+        using var analyticsAfter = await ReadList(vendorClient, $"{vendorRoot}/analytics", ct);
+        Assert.Equal(1, analyticsAfter.RootElement.GetProperty("completedOrderCount").GetInt32());
+        Assert.Equal(8000m, analyticsAfter.RootElement.GetProperty("grossRevenue").GetDecimal());
+        using var forbidden = await customer.GetAsync($"{vendorRoot}/wallet", ct);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        async Task<HttpResponseMessage> Withdraw(decimal amount, string key)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{vendorRoot}/payouts") { Content = JsonContent.Create(new { amount }) };
+            request.Headers.Add("Idempotency-Key", key);
+            return await vendorClient.SendAsync(request, ct);
+        }
+
+        using var withdrawn = await Withdraw(3000m, "wallet-withdrawal-01");
+        Assert.Equal(HttpStatusCode.Accepted, withdrawn.StatusCode);
+        using var withdrawal = JsonDocument.Parse(await withdrawn.Content.ReadAsStringAsync(ct));
+        var withdrawalId = withdrawal.RootElement.GetProperty("id").GetGuid();
+        Assert.Equal("Paid", withdrawal.RootElement.GetProperty("status").GetString());
+        Assert.Equal("development", withdrawal.RootElement.GetProperty("environment").GetString());
+        using var repeated = await Withdraw(3000m, "wallet-withdrawal-01");
+        using var repeatedBody = JsonDocument.Parse(await repeated.Content.ReadAsStringAsync(ct));
+        Assert.Equal(withdrawalId, repeatedBody.RootElement.GetProperty("id").GetGuid());
+        using var changed = await Withdraw(1m, "wallet-withdrawal-01");
+        Assert.Equal(HttpStatusCode.Conflict, changed.StatusCode);
+        using var insufficient = await Withdraw(5000.01m, "wallet-withdrawal-02");
+        Assert.Equal(HttpStatusCode.Conflict, insufficient.StatusCode);
+        using var history = await ReadList(vendorClient, $"{vendorRoot}/payouts", ct);
+        Assert.Equal(withdrawalId, Assert.Single(history.RootElement.GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
+        using var after = await ReadList(vendorClient, $"{vendorRoot}/wallet", ct);
+        Assert.Equal(5000m, after.RootElement.GetProperty("availableBalance").GetProperty("amount").GetDecimal());
+    }
+
+    [Fact]
     public async Task Admin_can_email_and_publish_announcements_to_selected_accounts_once_per_dispatch()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -217,7 +332,11 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
                     ["ExternalServices:SendGrid:ApiKey"] = "integration-test-key",
                     ["ExternalServices:SendGrid:FromEmail"] = "support@example.com"
                 }));
-            builder.ConfigureServices(services => services.AddHttpClient("SendGrid").ConfigurePrimaryHttpMessageHandler(() => mail));
+            builder.ConfigureServices(services =>
+            {
+                services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                services.AddHttpClient("SendGrid").ConfigurePrimaryHttpMessageHandler(() => mail);
+            });
         });
         using var admin = configuredApp.CreateClient();
         using var recipient = configuredApp.CreateClient();
@@ -278,6 +397,20 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         Assert.Contains("communication.email.accepted", audit.RootElement.GetRawText());
         Assert.Contains("communication.announcement.sent", audit.RootElement.GetRawText());
         Assert.DoesNotContain("Email content", audit.RootElement.GetRawText());
+
+        using var recoveryClient = configuredApp.CreateClient();
+        using var reset = await recoveryClient.PostAsJsonAsync("/api/v1/auth/forgot-password",
+            new { email = firstEmail.ToUpperInvariant() }, ct);
+        var resetBody = await reset.Content.ReadAsStringAsync(ct);
+        Assert.True(reset.StatusCode == HttpStatusCode.Accepted, $"Reset returned {reset.StatusCode}: {resetBody}");
+        Assert.Empty(resetBody);
+        using var unknownReset = await recoveryClient.PostAsJsonAsync("/api/v1/auth/forgot-password",
+            new { email = $"{Guid.NewGuid():N}@example.com" }, ct);
+        Assert.Equal(HttpStatusCode.Accepted, unknownReset.StatusCode);
+        Assert.Equal(2, mail.Requests.Count);
+        using var resetMail = JsonDocument.Parse(mail.Requests[1]);
+        Assert.Equal("Reset your ErrandRuns password", resetMail.RootElement.GetProperty("subject").GetString());
+        Assert.Equal(firstEmail, resetMail.RootElement.GetProperty("personalizations")[0].GetProperty("to")[0].GetProperty("email").GetString());
     }
 
     [Fact]

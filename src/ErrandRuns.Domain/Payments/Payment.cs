@@ -51,6 +51,7 @@ public sealed class Payment
     public string ProviderReference { get; private set; }
     public string IdempotencyKey { get; private set; }
     public string Provider { get; private set; }
+    public string? ProviderEnvironment { get; private set; }
     public string PaymentMethod { get; private set; }
     public string? CheckoutUrl { get; private set; }
     public string? AccessCode { get; private set; }
@@ -77,7 +78,7 @@ public sealed class Payment
         UpdatedAt = now;
     }
 
-    public void Confirm(string reference, DateTimeOffset now)
+    public void Confirm(string reference, DateTimeOffset now, string? providerEnvironment = null)
     {
         if (Status == PaymentStatus.Confirmed) return;
         if (Status is not (PaymentStatus.Pending or PaymentStatus.Authorized))
@@ -85,6 +86,7 @@ public sealed class Payment
         if (string.IsNullOrWhiteSpace(ProviderReference) || ProviderReference != reference)
             throw new DomainException("Payment reference does not match.");
         Status = PaymentStatus.Confirmed;
+        ProviderEnvironment = providerEnvironment;
         CheckoutUrl = null;
         AccessCode = null;
         UpdatedAt = now;
@@ -97,6 +99,14 @@ public sealed class Payment
         CheckoutUrl = null;
         AccessCode = null;
         UpdatedAt = now;
+    }
+
+    public void RecordVerifiedEnvironment(string environment)
+    {
+        if (Status != PaymentStatus.Confirmed || Provider != "Paystack" || environment is not ("live" or "test") ||
+            (ProviderEnvironment is not null && ProviderEnvironment != environment))
+            throw new DomainException("The payment environment cannot be updated.");
+        ProviderEnvironment = environment;
     }
 
     /// <summary>Records an externally confirmed refund. The provider refund reference is retained in the admin audit event.</summary>

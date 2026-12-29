@@ -169,7 +169,7 @@ public sealed class CustomerPaymentService(
 
         if (result.Succeeded)
         {
-            payment.Confirm(result.Reference, clock.UtcNow);
+            payment.Confirm(result.Reference, clock.UtcNow, result.ProviderEnvironment);
             if (errand.Status == ErrandStatus.PendingPayment) errand.ConfirmPayment();
             else if (errand.Status != ErrandStatus.PaymentConfirmed)
                 throw new DomainException("The errand can no longer accept this payment.");

@@ -18,6 +18,8 @@ namespace ErrandRuns.Infrastructure;
 public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> options) : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>(options)
 {
     public DbSet<Vendor> Vendors => Set<Vendor>();
+    public DbSet<VendorPayoutAccount> VendorPayoutAccounts => Set<VendorPayoutAccount>();
+    public DbSet<VendorWithdrawal> VendorWithdrawals => Set<VendorWithdrawal>();
     public DbSet<ErrandImage> ErrandImages => Set<ErrandImage>();
     public DbSet<VendorVerification> VendorVerifications => Set<VendorVerification>();
     public DbSet<VendorProduct> VendorProducts => Set<VendorProduct>();
@@ -37,6 +39,35 @@ public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> op
     {
         base.OnModelCreating(b);
         b.HasDefaultSchema("app");
+        b.Entity<Payment>().Property(x => x.ProviderEnvironment).HasMaxLength(16);
+        b.Entity<VendorWithdrawal>(e =>
+        {
+            e.ToTable("VendorWithdrawals", "payments");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Amount).HasPrecision(18, 2);
+            e.Property(x => x.Reference).HasMaxLength(80);
+            e.Property(x => x.IdempotencyKey).HasMaxLength(120);
+            e.Property(x => x.Environment).HasMaxLength(16);
+            e.Property(x => x.RecipientCode).HasMaxLength(120);
+            e.Property<byte[]>("RowVersion").IsRowVersion();
+            e.HasIndex(x => x.Reference).IsUnique();
+            e.HasIndex(x => new { x.VendorId, x.IdempotencyKey }).IsUnique();
+            e.HasIndex(x => new { x.VendorId, x.Environment, x.Status });
+            e.HasOne<Vendor>().WithMany().HasForeignKey(x => x.VendorId).OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<VendorOrder>().Property<byte[]>("RowVersion").IsRowVersion();
+        b.Entity<VendorPayoutAccount>(e =>
+        {
+            e.ToTable("VendorPayoutAccounts", "payments");
+            e.HasKey(x => x.VendorId);
+            e.Property(x => x.BankCode).HasMaxLength(20);
+            e.Property(x => x.BankName).HasMaxLength(120);
+            e.Property(x => x.AccountName).HasMaxLength(160);
+            e.Property(x => x.AccountNumberLast4).HasMaxLength(4);
+            e.Property(x => x.RecipientCode).HasMaxLength(120);
+            e.Property(x => x.Environment).HasMaxLength(16);
+            e.HasOne<Vendor>().WithOne().HasForeignKey<VendorPayoutAccount>(x => x.VendorId).OnDelete(DeleteBehavior.Cascade);
+        });
         b.Entity<Errand>().HasIndex(x => new { x.RunnerId, x.Status });
         b.Entity<AdminDispatch>(e =>
         {

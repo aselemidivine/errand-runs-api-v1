@@ -1,5 +1,6 @@
 using ErrandRuns.Domain.Common;
 using ErrandRuns.Domain.Errands;
+using ErrandRuns.Domain.Payments;
 namespace ErrandRuns.Domain.Vendors;
 public enum VendorType{Grocery,Restaurant}
 public enum VendorOrderStatus{Placed,Accepted,Preparing,ReadyForPickup,Completed,Cancelled}
@@ -34,6 +35,18 @@ public sealed class VendorOrder
     public VendorOrder(Guid id,Guid vendorId,Guid customerId,Guid errandId,string address,decimal latitude,decimal longitude,decimal subtotal,decimal fee,string? notes,DateTimeOffset now){_=new GeoPoint(latitude,longitude);if(string.IsNullOrWhiteSpace(address)||address.Trim().Length>500)throw new DomainException("Delivery address is required and cannot exceed 500 characters.");if((notes?.Trim().Length??0)>1000)throw new DomainException("Order notes cannot exceed 1000 characters.");Id=id;VendorId=vendorId;CustomerId=customerId;ErrandId=errandId;DeliveryAddress=address.Trim();DeliveryLatitude=latitude;DeliveryLongitude=longitude;Subtotal=subtotal;DeliveryFee=fee;Notes=string.IsNullOrWhiteSpace(notes)?null:notes.Trim();Status=VendorOrderStatus.Placed;CreatedAt=UpdatedAt=now;}
     public Guid Id{get;private set;} public Guid VendorId{get;private set;} public Guid CustomerId{get;private set;} public Guid ErrandId{get;private set;} public string DeliveryAddress{get;private set;} public decimal DeliveryLatitude{get;private set;} public decimal DeliveryLongitude{get;private set;} public decimal Subtotal{get;private set;} public decimal DeliveryFee{get;private set;} public decimal Total=>Subtotal+DeliveryFee;public string Currency{get;private set;}="NGN";public string? Notes{get;private set;}public VendorOrderStatus Status{get;private set;}public DateTimeOffset CreatedAt{get;private set;}public DateTimeOffset UpdatedAt{get;private set;}public IReadOnlyList<VendorOrderItem> Items=>_items;
     public void AddItem(VendorOrderItem item)=>_items.Add(item);
+    public DateTimeOffset? WalletCreditedAt { get; private set; }
+
+    public void CreditWallet(Errand errand, Payment? payment, DateTimeOffset now)
+    {
+        if (WalletCreditedAt is not null || Status == VendorOrderStatus.Cancelled) return;
+        if (errand.Id != ErrandId || errand.Status != ErrandStatus.Completed || payment is null ||
+            payment.Status != PaymentStatus.Confirmed || payment.ErrandId != ErrandId || payment.CustomerId != CustomerId ||
+            payment.Amount.Currency != Currency || payment.Amount.Amount != Total)
+            throw new DomainException("A matching confirmed payment is required to credit the vendor wallet.");
+
+        WalletCreditedAt = now;
+    }
     public void ReplaceUnpaid(string address,decimal latitude,decimal longitude,decimal subtotal,decimal fee,string? notes,IReadOnlyList<VendorOrderItem> items,DateTimeOffset now){if(Status!=VendorOrderStatus.Placed)throw new DomainException("Only an unpaid placed order can be updated.");_=new GeoPoint(latitude,longitude);if(string.IsNullOrWhiteSpace(address)||address.Trim().Length>500)throw new DomainException("Delivery address is required and cannot exceed 500 characters.");if((notes?.Trim().Length??0)>1000)throw new DomainException("Order notes cannot exceed 1000 characters.");if(items.Count is <1 or >50)throw new DomainException("An order requires between 1 and 50 products.");DeliveryAddress=address.Trim();DeliveryLatitude=latitude;DeliveryLongitude=longitude;Subtotal=subtotal;DeliveryFee=fee;Notes=string.IsNullOrWhiteSpace(notes)?null:notes.Trim();_items.Clear();_items.AddRange(items);UpdatedAt=now;}
     public void ChangeStatus(VendorOrderStatus status,DateTimeOffset now){var valid=(Status,status) switch{(VendorOrderStatus.Placed,VendorOrderStatus.Accepted or VendorOrderStatus.Cancelled)=>true,(VendorOrderStatus.Accepted,VendorOrderStatus.Preparing or VendorOrderStatus.Cancelled)=>true,(VendorOrderStatus.Preparing,VendorOrderStatus.ReadyForPickup)=>true,(VendorOrderStatus.ReadyForPickup,VendorOrderStatus.Completed)=>true,_=>false};if(!valid)throw new DomainException($"Order cannot move from {Status} to {status}.");Status=status;UpdatedAt=now;}
 }
