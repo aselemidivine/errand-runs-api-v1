@@ -23,9 +23,15 @@ public sealed class RunnerService(
 
     public async Task<RunnerDashboard> SetAvailability(bool available, CancellationToken ct)
     {
-        var runner = await Profile(ct);
-        runner.SetAvailable(available);
-        await runners.Save(ct);
+        await runners.InAssignmentTransaction(async () =>
+        {
+            var runner = await Profile(ct);
+            runner.SetAvailable(available);
+            if (!available)
+                foreach (var pending in await errands.PendingAssignments(current.UserId, ct)) pending.Decline(current.UserId);
+            await runners.Save(ct);
+            return true;
+        }, ct);
         return await Dashboard(ct);
     }
 
@@ -59,8 +65,11 @@ public sealed class RunnerService(
         var summaries = values.Select(e =>
         {
             var earning = compensation.Calculate(e);
+            var lastStopCompletedAt=e.Stops.Where(stop=>stop.CompletedAt.HasValue)
+                .Select(stop=>stop.CompletedAt).Max();
             return new RunnerJobSummary(e.Id, e.Title, e.Category, e.Status,
-                e.Stops.Count, new(earning.Amount, earning.Currency), e.ScheduledFor);
+                e.Stops.Count, new(earning.Amount, earning.Currency), e.ScheduledFor,
+                e.CreatedAt,lastStopCompletedAt);
         }).ToList();
         return new(summaries, page, pageSize, total,
             total == 0 ? 0 : (int)Math.Ceiling(total / (double)pageSize));

@@ -76,7 +76,9 @@ public sealed class PaystackPaymentGateway(
             && amountValue.TryGetDecimal(out var value)
                 ? value
                 : throw new ExternalServiceException("Paystack returned an invalid payment amount.");
-        return new(reference, status, subunits / 100m, currency);
+        var environment = data.TryGetProperty("domain", out var domain) && domain.ValueKind == JsonValueKind.String
+            ? domain.GetString() : null;
+        return new(reference, status, subunits / 100m, currency, environment is "live" or "test" ? environment : null);
     }
 
     private PaystackOptions RequiredOptions()

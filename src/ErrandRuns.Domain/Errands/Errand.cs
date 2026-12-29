@@ -193,11 +193,14 @@ public sealed class Errand
     public Guid Id { get; private set; }
     public Guid CustomerId { get; private set; }
     public Guid? RunnerId { get; private set; }
+    public bool RequiresManualAssignment { get; private set; }
+    public void RequireManualAssignment() => RequiresManualAssignment = true;
     public string Title { get; private set; }
     public ErrandCategory Category { get; private set; }
     public ErrandStatus Status { get; private set; }
     public DateTimeOffset? ScheduledFor { get; private set; }
     public DateTimeOffset CreatedAt { get; private set; }
+    public DateTimeOffset? AdminArchivedAt { get; private set; }
     public string? PreferredProvider { get; private set; }
     public string? SpecialInstructions { get; private set; }
     public decimal PackageWeightKg{get;private set;}
@@ -266,6 +269,10 @@ public sealed class Errand
 
     public void BeginMatching() =>
         Transition(ErrandStatus.SearchingForRunner);
+
+    public static bool IsAcceptedRunnerWork(ErrandStatus status) => status is ErrandStatus.RunnerAccepted or
+        ErrandStatus.RunnerEnRoute or ErrandStatus.AtStop or ErrandStatus.TaskInProgress or
+        ErrandStatus.Delivering or ErrandStatus.AwaitingConfirmation;
 
     public void AssignRunner(Guid runnerId)
     {
@@ -391,6 +398,30 @@ public sealed class Errand
         Status = ErrandStatus.Cancelled;
     }
 
+    public void CancelByAdministrator()
+    {
+        if (Status is ErrandStatus.Completed or ErrandStatus.Cancelled or ErrandStatus.Failed)
+            throw new DomainException("A completed, cancelled, or failed errand cannot be cancelled again.");
+        Status = ErrandStatus.Cancelled;
+        CompletionCodeHash = null;
+    }
+
+    public ErrandStatus PlaceOnDisputeHold()
+    {
+        if (Status is ErrandStatus.Completed or ErrandStatus.Cancelled or ErrandStatus.Failed or ErrandStatus.Disputed)
+            throw new DomainException("This errand cannot be placed on dispute hold.");
+        var previous = Status;
+        Status = ErrandStatus.Disputed;
+        return previous;
+    }
+
+    public void ResolveDispute(ErrandStatus previousStatus, ErrandDisputeOutcome outcome)
+    {
+        if (Status != ErrandStatus.Disputed) throw new DomainException("Errand is not on dispute hold.");
+        Status = outcome == ErrandDisputeOutcome.CancelErrand ? ErrandStatus.Cancelled : previousStatus;
+        if (outcome == ErrandDisputeOutcome.CancelErrand) CompletionCodeHash = null;
+    }
+
     public void EnsureCanDeleteUnpaid()
     {
         if (Status is not (
@@ -401,6 +432,13 @@ public sealed class Errand
             throw new DomainException(
                 "Only an unpaid errand can be deleted. Cancel paid or active errands instead.");
         }
+    }
+
+    public void ArchiveForAdmin(DateTimeOffset now)
+    {
+        if (Status != ErrandStatus.Cancelled)
+            throw new DomainException("Only a cancelled errand can be archived.");
+        AdminArchivedAt ??= now;
     }
 
     public void ReplaceUnpaid(Errand replacement)
@@ -463,4 +501,13 @@ public sealed class Errand
 
     private static string? Clean(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+}
+
+public sealed class ErrandImage(Guid id, Guid errandId, byte[] data, string contentType, DateTimeOffset createdAt)
+{
+    public Guid Id { get; private set; } = id;
+    public Guid ErrandId { get; private set; } = errandId;
+    public byte[] Data { get; private set; } = data;
+    public string ContentType { get; private set; } = contentType;
+    public DateTimeOffset CreatedAt { get; private set; } = createdAt;
 }

@@ -17,7 +17,7 @@ public sealed class LocationSearchApiTests : IClassFixture<WebApplicationFactory
     {
         client = factory.WithWebHostBuilder(builder =>
         {
-            builder.UseEnvironment("Development");
+            builder.UseEnvironment("Testing");
             builder.ConfigureAppConfiguration((_, configuration) =>
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>
                 {

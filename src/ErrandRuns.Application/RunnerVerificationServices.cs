@@ -94,6 +94,13 @@ public sealed class RunnerVerificationService(
         return Map(verification);
     }
 
+    public async Task<DocumentUpload?> ReadDocument(Guid runnerId, bool identity, CancellationToken ct)
+    {
+        var verification = await Find(runnerId, ct);
+        var key = identity ? verification.IdentityDocumentKey : verification.OwnershipDocumentKey;
+        return string.IsNullOrWhiteSpace(key) ? null : await storage.Read(key, ct);
+    }
+
     public async Task<RunnerVerificationDetails> Approve(Guid runnerId, CancellationToken ct)
     {
         var verification = await Find(runnerId, ct);
@@ -159,6 +166,8 @@ public sealed class RunnerOfferService(
     ICurrentUser current,
     IClock clock)
 {
+    public static readonly TimeSpan LocationFreshness = TimeSpan.FromMinutes(15);
+
     public async Task<PagedRunnerOffers> Nearby(decimal? latitude, decimal? longitude,
         decimal radiusKm, ErrandCategory? category, int page, int pageSize, CancellationToken ct)
     {
@@ -173,14 +182,16 @@ public sealed class RunnerOfferService(
         var longitudeScale = Math.Max(0.01m,
             (decimal)Math.Cos((double)lat * Math.PI / 180d));
         var longitudeDelta = radiusKm / (111.32m * longitudeScale);
-        var candidates = await errands.ListAvailableOffers(lat - latitudeDelta,
+        var candidates = await errands.ListOffersForRunner(current.UserId, lat - latitudeDelta,
             lat + latitudeDelta, lon - longitudeDelta,
-            lon + longitudeDelta, 500, ct);
-        var matches = candidates.Where(e => category is null || e.Category == category)
-            .Where(e => !declined.Contains(e.Id))
-            .Select(e => Map(e, Distance(lat, lon, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude)))
-            .Where(x => x.DistanceKm <= radiusKm).OrderBy(x => x.DistanceKm).ThenBy(x => x.ScheduledFor).ToList();
-        return new(matches.Skip((page - 1) * pageSize).Take(pageSize).ToList(), page,
+            lon + longitudeDelta, category, 500, ct);
+        var matches = candidates.Where(e => e.Stops.Count > 0 && !declined.Contains(e.Id))
+            .Select(e => new { Errand = e, Assigned = e.Status == ErrandStatus.RunnerAssigned && e.RunnerId == current.UserId,
+                DistanceKm = Distance(lat, lon, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude) })
+            .Where(x => x.Assigned || (x.DistanceKm <= radiusKm && (category is null || x.Errand.Category == category)))
+            .OrderByDescending(x => x.Assigned).ThenBy(x => x.DistanceKm).ThenBy(x => x.Errand.ScheduledFor)
+            .Select(x => Map(x.Errand, x.DistanceKm)).ToList();
+        return new(matches.Skip((int)Math.Min((long)(page - 1) * pageSize, int.MaxValue)).Take(pageSize).ToList(), page,
             pageSize, matches.Count, matches.Count == 0 ? 0 : (int)Math.Ceiling(matches.Count / (double)pageSize));
     }
 
@@ -188,7 +199,8 @@ public sealed class RunnerOfferService(
     {
         var runner=await EnsureAvailable(ct);var location=ResolveLocation(runner,latitude,longitude);
         var e = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand offer not found.");
-        EnsureOffer(e);
+        if (await runners.HasDeclinedOffer(current.UserId, id, ct)) throw new DomainException("This errand has been declined.");
+        EnsureOffer(e, current.UserId);
         var summary = Map(e, Distance(location.Latitude, location.Longitude, e.Stops[0].Location.Latitude, e.Stops[0].Location.Longitude));
         return new(summary, e.PreferredProvider, e.SpecialInstructions,
             e.Stops.Select(MapStop).ToList(), e.Items.Select(i => new ErrandItemDetails(i.Id, i.Name, i.Quantity, i.Unit, i.EstimatedUnitPrice)).ToList());
@@ -196,15 +208,24 @@ public sealed class RunnerOfferService(
 
     public async Task<ErrandSummary> Accept(Guid id, CancellationToken ct)
     {
-        var runner = await EnsureAvailable(ct);
-        var e = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand offer not found.");
-        EnsureOffer(e);
-        e.BeginMatching();
-        e.AssignRunner(current.UserId);
-        e.Accept(current.UserId);
-        runner.Assign();
-        try { await errands.Save(ct); }
-        catch (ConcurrencyConflictException) { throw new DomainException("This errand was accepted by another runner."); }
+        var e = await runners.InAssignmentTransaction(async () =>
+        {
+            var runner = await EnsureAvailable(ct);
+            var errand = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand offer not found.");
+            if (await runners.HasDeclinedOffer(current.UserId, id, ct)) throw new DomainException("This errand has been declined.");
+            if (errand.Status != ErrandStatus.RunnerAssigned || errand.RunnerId != current.UserId)
+            {
+                EnsureOffer(errand);
+                errand.BeginMatching();
+                errand.AssignRunner(current.UserId);
+            }
+            errand.Accept(current.UserId);
+            runner.Assign();
+            foreach (var pending in await errands.PendingAssignments(current.UserId, ct))
+                if (pending.Id != id) pending.Decline(current.UserId);
+            await errands.Save(ct);
+            return errand;
+        }, ct);
         await notifications.Publish(e.CustomerId, Domain.Communications.NotificationType.ErrandUpdate,
             "Runner accepted your errand", e.Title, e.Id, ct);
         await notifications.Publish(current.UserId, Domain.Communications.NotificationType.NewAssignment,
@@ -215,14 +236,18 @@ public sealed class RunnerOfferService(
 
     public async Task Decline(Guid id, CancellationToken ct)
     {
-        await EnsureAvailable(ct);
-        var e = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand offer not found.");
-        EnsureOffer(e);
-        if (!await runners.HasDeclinedOffer(current.UserId, id, ct))
+        await runners.InAssignmentTransaction(async () =>
         {
+            await EnsureAvailable(ct);
+            if (await runners.HasDeclinedOffer(current.UserId, id, ct)) return false;
+            var errand = await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand offer not found.");
+            if (errand.Status == ErrandStatus.RunnerAssigned && errand.RunnerId == current.UserId)
+                errand.Decline(current.UserId);
+            else EnsureOffer(errand);
             runners.AddDeclinedOffer(new RunnerDeclinedOffer(current.UserId, id, clock.UtcNow));
-            await runners.Save(ct);
-        }
+            await errands.Save(ct);
+            return true;
+        }, ct);
     }
 
     private async Task<RunnerProfile> EnsureAvailable(CancellationToken ct)
@@ -237,20 +262,21 @@ public sealed class RunnerOfferService(
     {
         if(latitude.HasValue!=longitude.HasValue)throw new ArgumentException("Provide both latitude and longitude, or omit both.");
         if(latitude.HasValue)return new GeoPoint(latitude.Value,longitude!.Value);
-        if(runner.CurrentLatitude is null||runner.CurrentLongitude is null||runner.LocationUpdatedAt is null||runner.LocationUpdatedAt<clock.UtcNow.AddMinutes(-15))
+        if(runner.CurrentLatitude is null||runner.CurrentLongitude is null||runner.LocationUpdatedAt is null||runner.LocationUpdatedAt<clock.UtcNow - LocationFreshness)
             throw new DomainException("Current location is unavailable. Publish your location and try again.");
         return new GeoPoint(runner.CurrentLatitude.Value,runner.CurrentLongitude.Value);
     }
 
-    private static void EnsureOffer(Errand e)
+    private static void EnsureOffer(Errand e, Guid? assignedTo = null)
     {
-        if (e.Status != ErrandStatus.PaymentConfirmed || e.RunnerId is not null || e.Stops.Count == 0)
+        var open = e.Status == ErrandStatus.PaymentConfirmed && !e.RequiresManualAssignment && e.RunnerId is null;
+        var assigned = assignedTo is not null && e.Status == ErrandStatus.RunnerAssigned && e.RunnerId == assignedTo;
+        if ((!open && !assigned) || e.Stops.Count == 0)
             throw new DomainException("This errand is no longer available.");
     }
 
     private RunnerOfferSummary Map(Errand e, decimal distance)
     {
-        EnsureOffer(e);
         var earning = compensation.Calculate(e);
         var minutes = (int)Math.Ceiling(distance / 20m * 60m + e.Stops.Count * 10m);
         return new(e.Id, e.Title, e.Category, e.Stops.Count, decimal.Round(distance, 1),
@@ -276,8 +302,6 @@ public sealed class CustomerRunnerDiscoveryService(
     ICurrentUser current,
     IClock clock)
 {
-    private static readonly TimeSpan LocationFreshness = TimeSpan.FromMinutes(5);
-
     public async Task<PagedNearbyRunners> Nearby(decimal latitude, decimal longitude,
         decimal radiusKm, int page, int pageSize, CancellationToken ct)
         => await Nearby(latitude, longitude, radiusKm, null, page, pageSize, ct);
@@ -299,7 +323,7 @@ public sealed class CustomerRunnerDiscoveryService(
         var longitudeDelta = radiusKm / (111.32m * longitudeScale);
         var candidates = await runners.SearchNearby(latitude - latitudeDelta,
             latitude + latitudeDelta, longitude - longitudeDelta, longitude + longitudeDelta,
-            clock.UtcNow - LocationFreshness, 1000, ct);
+            clock.UtcNow - RunnerOfferService.LocationFreshness, 1000, ct);
         var selectedSpecialties = specialties?.Distinct().ToHashSet() ?? [];
         var matches = candidates.Select(value => new
             {

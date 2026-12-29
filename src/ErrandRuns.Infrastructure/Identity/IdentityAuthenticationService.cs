@@ -41,7 +41,7 @@ public sealed class IdentityAuthenticationService(
         var user = identifier.Contains('@')
             ? await users.FindByEmailAsync(identifier)
             : await users.Users.SingleOrDefaultAsync(value => value.PhoneNumber == identifier, ct);
-        if (user is null || !await users.CheckPasswordAsync(user, request.Password))
+        if (user is null || user.IsDisabled || !await users.CheckPasswordAsync(user, request.Password))
             return AuthenticationResult.Failure("Email or password is incorrect.");
 
         return AuthenticationResult.Success(await ToAccount(user, ct));
@@ -58,6 +58,7 @@ public sealed class IdentityAuthenticationService(
         var user = await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey);
         if (user is not null)
         {
+            if (user.IsDisabled) return AuthenticationResult.Failure("Account is disabled.");
             if (!await users.IsInRoleAsync(user, role))
                 return AuthenticationResult.Failure("This Google account is registered with a different ErrandRuns role.");
             return AuthenticationResult.Success(await ToAccount(user, ct));
@@ -66,6 +67,7 @@ public sealed class IdentityAuthenticationService(
         user = await users.FindByEmailAsync(identity.Email);
         if (user is not null)
         {
+            if (user.IsDisabled) return AuthenticationResult.Failure("Account is disabled.");
             if (!await users.IsInRoleAsync(user, role))
                 return AuthenticationResult.Failure("This email is registered with a different ErrandRuns role.");
             var linked = await users.AddLoginAsync(user, login);
@@ -76,7 +78,7 @@ public sealed class IdentityAuthenticationService(
 
         var roleResult = await EnsureRole(role);
         if (!roleResult.Succeeded) return Failure(roleResult);
-        user = new ApplicationUser(identity.DisplayName, identity.Email) { EmailConfirmed = true };
+        user = new ApplicationUser(identity.DisplayName, identity.Email, joinedAt: clock.UtcNow) { EmailConfirmed = true };
         var created = await users.CreateAsync(user);
         if (!created.Succeeded) return Failure(created);
         var roleAdded = await users.AddToRoleAsync(user, role);
@@ -103,12 +105,30 @@ public sealed class IdentityAuthenticationService(
     {
         var user = await users.FindByIdAsync(userId.ToString());
         if (user is null) return AuthenticationResult.Failure("Account was not found.");
-
         var result = await users.ChangePasswordAsync(user, request.CurrentPassword, request.NewPassword);
         if(result.Succeeded){user.RecordPasswordChanged(clock.UtcNow);await users.UpdateAsync(user);}
         return result.Succeeded
             ? AuthenticationResult.Success(await ToAccount(user, ct))
             : Failure(result);
+    }
+
+    public async Task<AuthenticationResult> UpdateManagedAccount(ApplicationUser user, UpdateAccount? profile,
+        bool? isDisabled, CancellationToken ct)
+    {
+        if (isDisabled is bool disabled && user.IsDisabled != disabled)
+        {
+            var now = clock.UtcNow;
+            user.SetDisabled(disabled, now);
+            if (disabled)
+            {
+                var sessions = await db.AccountSessions.Where(x => x.UserId == user.Id && x.RevokedAt == null).ToListAsync(ct);
+                foreach (var session in sessions) session.Revoke(now);
+                var challenges = await db.LoginChallenges.Where(x => x.UserId == user.Id && x.UsedAt == null).ToListAsync(ct);
+                foreach (var challenge in challenges) challenge.Use(now);
+            }
+        }
+
+        return profile is null ? await SaveAccount(user, ct) : await UpdateProfile(user, profile, null, ct);
     }
 
     public async Task DeleteAccount(Guid userId, DeleteAccountRequest request, CancellationToken ct)
@@ -119,7 +139,12 @@ public sealed class IdentityAuthenticationService(
             ?? throw new KeyNotFoundException("Account was not found.");
         if (!await users.CheckPasswordAsync(user, request.CurrentPassword))
             throw new UnauthorizedAccessException("Current password is incorrect.");
+        await DeleteAccount(user, ct);
+    }
 
+    public async Task DeleteAccount(ApplicationUser user, CancellationToken ct)
+    {
+        var userId = user.Id;
         var protectedStatuses=new[]{ErrandStatus.PaymentConfirmed,ErrandStatus.SearchingForRunner,ErrandStatus.RunnerAssigned,ErrandStatus.RunnerAccepted,ErrandStatus.RunnerEnRoute,ErrandStatus.AtStop,ErrandStatus.TaskInProgress,ErrandStatus.Delivering,ErrandStatus.AwaitingConfirmation,ErrandStatus.Disputed};
         var hasOpenErrands = await db.Errands.AnyAsync(errand =>
             (errand.CustomerId == userId || errand.RunnerId == userId) && protectedStatuses.Contains(errand.Status), ct);
@@ -141,6 +166,12 @@ public sealed class IdentityAuthenticationService(
                     ? -entry.Amount : entry.Amount) > 0))
             throw new DomainException("Withdraw your available runner earnings before deleting your account.");
 
+        var vendor = await db.Vendors.SingleOrDefaultAsync(value => value.OwnerId == userId, ct);
+        if (vendor is not null && await db.VendorOrders.AnyAsync(order => order.VendorId == vendor.Id, ct))
+            throw new DomainException("This vendor account has marketplace order history that must be retained for customer support and financial reconciliation. Contact ErrandRuns support to close the store and request account erasure.");
+        if (await db.VendorOrders.AnyAsync(order => order.CustomerId == userId, ct))
+            throw new DomainException("This account has marketplace order history that must be retained.");
+
         // Identity and cleanup share this DbContext. On SQL Server, commit the
         // cleanup and account removal together so a failed delete rolls back.
         await using var transaction = db.Database.IsRelational()
@@ -152,8 +183,14 @@ public sealed class IdentityAuthenticationService(
             .Where(value => value.RunnerId == userId).ToListAsync(ct));
         db.Reviews.RemoveRange(await db.Reviews
             .Where(value=>value.ReviewerId==userId||value.RevieweeId==userId).ToListAsync(ct));
-        await db.SaveChangesAsync(ct);
-
+        if (vendor is not null)
+        {
+            db.VendorPromotions.RemoveRange(await db.VendorPromotions
+                .Where(value => value.VendorId == vendor.Id).ToListAsync(ct));
+            db.VendorProducts.RemoveRange(await db.VendorProducts
+                .Where(value => value.VendorId == vendor.Id).ToListAsync(ct));
+            db.Vendors.Remove(vendor);
+        }
         var result = await users.DeleteAsync(user);
         if (!result.Succeeded)
             throw new DomainException("The account could not be deleted. Please try again.");
@@ -178,6 +215,12 @@ public sealed class IdentityAuthenticationService(
     {
         var user = await users.FindByIdAsync(userId.ToString());
         if (user is null) return AuthenticationResult.Failure("Account was not found.");
+        return await UpdateProfile(user, request, profilePicture, ct);
+    }
+
+    private async Task<AuthenticationResult> UpdateProfile(ApplicationUser user, UpdateAccount request,
+        ProfilePictureUpload? profilePicture, CancellationToken ct)
+    {
         if (string.IsNullOrWhiteSpace(request.DisplayName))
             return AuthenticationResult.Failure("Display name is required.");
         if (request.DisplayName.Trim().Length > 120)
@@ -186,7 +229,7 @@ public sealed class IdentityAuthenticationService(
             return AuthenticationResult.Failure("Bio cannot exceed 300 characters.");
 
         var phone = NormalizePhone(request.PhoneNumber);
-        if (phone is not null && await users.Users.AnyAsync(value => value.Id != userId && value.PhoneNumber == phone, ct))
+        if (phone is not null && await users.Users.AnyAsync(value => value.Id != user.Id && value.PhoneNumber == phone, ct))
             return AuthenticationResult.Failure("Phone number is already in use.");
 
         var phoneChanged = !string.Equals(user.PhoneNumber, phone, StringComparison.Ordinal);
@@ -195,6 +238,11 @@ public sealed class IdentityAuthenticationService(
         if (profilePicture is not null)
             user.SetProfilePicture(profilePicture.Data, profilePicture.ContentType, clock.UtcNow);
 
+        return await SaveAccount(user, ct);
+    }
+
+    private async Task<AuthenticationResult> SaveAccount(ApplicationUser user, CancellationToken ct)
+    {
         var result = await users.UpdateAsync(user);
         return result.Succeeded
             ? AuthenticationResult.Success(await ToAccount(user, ct))
@@ -237,8 +285,8 @@ public sealed class IdentityAuthenticationService(
     {
         if (string.IsNullOrWhiteSpace(request.Email)) return null;
         var user = await users.FindByEmailAsync(request.Email.Trim());
-        if (user is null) return null;
-        return new PasswordResetTicket(await users.GeneratePasswordResetTokenAsync(user));
+        if (user?.Email is not { Length: > 0 } email) return null;
+        return new PasswordResetTicket(await users.GeneratePasswordResetTokenAsync(user), email);
     }
 
     public async Task<AuthenticationResult> ResetPassword(ResetPassword request, CancellationToken ct)
@@ -347,7 +395,7 @@ public sealed class IdentityAuthenticationService(
         if (phone is not null && await users.Users.AnyAsync(value => value.PhoneNumber == phone, ct))
             return AuthenticationResult.Failure("Phone number is already in use.");
 
-        var user = new ApplicationUser(request.DisplayName, request.Email, phone);
+        var user = new ApplicationUser(request.DisplayName, request.Email, phone, clock.UtcNow);
         var createResult = await users.CreateAsync(user, request.Password);
         if (!createResult.Succeeded) return Failure(createResult);
 
@@ -374,7 +422,9 @@ public sealed class IdentityAuthenticationService(
     private async Task<AccountDetails> ToAccount(ApplicationUser user, CancellationToken ct)
     {
         var rolesForUser = await users.GetRolesAsync(user);
-        var role = rolesForUser.SingleOrDefault() ?? throw new InvalidOperationException("Account has no role.");
+        var role = rolesForUser.FirstOrDefault(value => value is "Customer" or "Runner" or "Vendor")
+            ?? rolesForUser.FirstOrDefault()
+            ?? throw new InvalidOperationException("Account has no role.");
         var runnerStatus = role == "Runner"
             ? await db.Runners.AsNoTracking().Where(r => r.UserId == user.Id).Select(r => (RunnerStatus?)r.Status).SingleOrDefaultAsync(ct)
             : null;
@@ -396,7 +446,8 @@ public sealed class IdentityAuthenticationService(
                 : $"/api/v1/users/{user.Id:D}/profile-picture",
             user.ProfilePictureUpdatedAt,
             rating,
-            reviewCount);
+            reviewCount,
+            user.IsDisabled);
     }
 
     private static AuthenticationResult Failure(IdentityResult result) =>

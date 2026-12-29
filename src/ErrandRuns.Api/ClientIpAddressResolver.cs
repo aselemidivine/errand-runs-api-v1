@@ -4,6 +4,16 @@ namespace ErrandRuns.Api;
 
 public static class ClientIpAddressResolver
 {
+    public static string? Format(IPAddress? address)
+    {
+        if (address is null) return null;
+        if (IPAddress.IsLoopback(address)) return IPAddress.Loopback.ToString();
+        return (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+    }
+
+    public static string? FormatStored(string? address) =>
+        IPAddress.TryParse(address, out var parsed) ? Format(parsed) : address;
+
     public static IPAddress Resolve(HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);

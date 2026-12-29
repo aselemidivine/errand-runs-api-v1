@@ -36,7 +36,8 @@ using Serilog;
 
 // Create the application builder and configure Serilog for structured logging.
 var builder = WebApplication.CreateBuilder(args);
-builder.Configuration.LoadLocalDotEnv(builder.Environment.ContentRootPath);
+if (!builder.Environment.IsEnvironment("Testing"))
+    builder.Configuration.LoadLocalDotEnv(builder.Environment.ContentRootPath);
 
 builder.Host.UseSerilog(
     (context, logger) =>
@@ -45,7 +46,10 @@ builder.Host.UseSerilog(
             .Enrich.FromLogContext()
             .WriteTo.Console());
 
-var databaseProvider = builder.Configuration["Database:Provider"] ?? "SqlServer";
+// Test hosts must never inherit a developer's local SQL/.env configuration.
+var databaseProvider = builder.Environment.IsEnvironment("Testing")
+    ? "InMemory"
+    : builder.Configuration["Database:Provider"] ?? "SqlServer";
 
 // Read JWT configuration and ensure a sufficiently strong signing key exists.
 var jwt = builder.Configuration.GetSection("Jwt");
@@ -64,7 +68,7 @@ if (databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
 {
     // This provider is only for local API exploration. It has no persistence,
     // does not run migrations, and must never be selected outside Development.
-    if (!builder.Environment.IsDevelopment())
+    if (!builder.Environment.IsDevelopment() && !builder.Environment.IsEnvironment("Testing"))
         throw new InvalidOperationException("The in-memory database is only allowed in Development.");
 
     builder.Services.AddDbContext<ErrandRunsDbContext>(options => options.UseInMemoryDatabase("ErrandRuns"));
@@ -108,7 +112,9 @@ builder.Services.AddScoped<IUserPreferenceRepository, UserPreferenceRepository>(
 builder.Services.AddScoped<ICommunicationRepository, CommunicationRepository>();
 builder.Services.AddScoped<IReviewRepository, ReviewRepository>();
 builder.Services.AddScoped<IVendorMarketplaceRepository, VendorMarketplaceRepository>();
-builder.Services.AddScoped<IAuthenticationService, IdentityAuthenticationService>();
+builder.Services.AddScoped<IMarketplaceEngagementRepository, MarketplaceEngagementRepository>();
+builder.Services.AddScoped<IdentityAuthenticationService>();
+builder.Services.AddScoped<IAuthenticationService>(services => services.GetRequiredService<IdentityAuthenticationService>());
 builder.Services.AddSingleton<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
 builder.Services.AddScoped<ErrandService>();
 builder.Services.AddScoped<RunnerService>();
@@ -116,6 +122,7 @@ builder.Services.AddScoped<RunnerVerificationService>();
 builder.Services.AddScoped<RunnerOfferService>();
 builder.Services.AddScoped<CustomerRunnerDiscoveryService>();
 builder.Services.AddScoped<RunnerFinanceService>();
+builder.Services.AddScoped<VendorWithdrawalService>();
 builder.Services.AddScoped<CustomerPaymentService>();
 builder.Services.AddScoped<NotificationService>();
 builder.Services.AddScoped<INotificationPublisher>(provider=>provider.GetRequiredService<NotificationService>());
@@ -125,6 +132,7 @@ builder.Services.AddScoped<UserPreferenceService>();
 builder.Services.AddScoped<ReviewService>();
 builder.Services.AddScoped<LocationDiscoveryService>();
 builder.Services.AddScoped<VendorMarketplaceService>();
+builder.Services.AddScoped<MarketplaceEngagementService>();
 builder.Services.AddSingleton<IRealtimeCommunications, SignalRCommunications>();
 builder.Services.AddScoped<IRunnerMatchingService, RunnerMatchingService>();
 builder.Services.AddSingleton(new RunnerCompensationPolicy(
@@ -136,21 +144,24 @@ if (paystackEnabled)
 {
     builder.Services.AddScoped<IPaymentGateway, PaystackPaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, PaystackPayoutGateway>();
+    builder.Services.AddScoped<IVendorTransferGateway, PaystackPayoutGateway>();
 }
-else if (builder.Environment.IsDevelopment())
+else if (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Testing"))
 {
     builder.Services.AddScoped<IPaymentGateway, DevelopmentPaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, DevelopmentPayoutGateway>();
+    builder.Services.AddScoped<IVendorTransferGateway, DevelopmentPayoutGateway>();
 }
 else
 {
     builder.Services.AddScoped<IPaymentGateway, UnavailablePaymentGateway>();
     builder.Services.AddScoped<IPayoutGateway, UnavailablePayoutGateway>();
+    builder.Services.AddScoped<IVendorTransferGateway, UnavailablePayoutGateway>();
 }
 
 var termiiEnabled = builder.Configuration.GetValue<bool>("ExternalServices:Termii:Enabled");
 if (termiiEnabled) builder.Services.AddScoped<IPhoneOtpSender, TermiiPhoneOtpSender>();
-else if (builder.Environment.IsDevelopment()) builder.Services.AddScoped<IPhoneOtpSender, DevelopmentPhoneOtpSender>();
+else if (builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Testing")) builder.Services.AddScoped<IPhoneOtpSender, DevelopmentPhoneOtpSender>();
 else builder.Services.AddScoped<IPhoneOtpSender, UnavailablePhoneOtpSender>();
 
 // Pricing and clock services are stateless, so they can be registered as singletons.
@@ -190,28 +201,25 @@ builder.Services
             // Allow a small amount of clock difference between systems.
             ClockSkew = TimeSpan.FromSeconds(30)
         };
-        options.Events=new JwtBearerEvents
-        {
-            OnTokenValidated=async context=>
-            {
-                var sid=context.Principal?.FindFirstValue("sid");
-                if(!Guid.TryParse(sid,out var sessionId)){context.Fail("Session claim is missing.");return;}
-                var db=context.HttpContext.RequestServices.GetRequiredService<ErrandRunsDbContext>();
-                var active=await db.AccountSessions.AsNoTracking().AnyAsync(x=>x.Id==sessionId&&x.RevokedAt==null&&x.ExpiresAt>DateTimeOffset.UtcNow,context.HttpContext.RequestAborted);
-                if(!active)context.Fail("Session is expired or revoked.");
-            }
-        };
         options.Events = new JwtBearerEvents
         {
             OnTokenValidated = async context =>
             {
                 var subject = context.Principal?.FindFirstValue(JwtRegisteredClaimNames.Sub);
-                if (!Guid.TryParse(subject, out var userId) ||
-                    !await context.HttpContext.RequestServices
-                        .GetRequiredService<ErrandRunsDbContext>()
-                        .Users.AnyAsync(user => user.Id == userId,
-                            context.HttpContext.RequestAborted))
-                    context.Fail("Account no longer exists.");
+                var session = context.Principal?.FindFirstValue("sid");
+                if (!Guid.TryParse(subject, out var userId) || !Guid.TryParse(session, out var sessionId))
+                {
+                    context.Fail("Account or session claim is missing.");
+                    return;
+                }
+
+                var db = context.HttpContext.RequestServices.GetRequiredService<ErrandRunsDbContext>();
+                var now = DateTimeOffset.UtcNow;
+                var active = await db.AccountSessions.AnyAsync(x => x.Id == sessionId && x.UserId == userId &&
+                    x.RevokedAt == null && x.ExpiresAt > now && db.Users.Any(user => user.Id == userId && !user.IsDisabled &&
+                        (user.LastDisabledAt == null || x.CreatedAt > user.LastDisabledAt)),
+                    context.HttpContext.RequestAborted);
+                if (!active) context.Fail("Account or session is inactive.");
             },
             OnMessageReceived = context =>
             {
@@ -224,7 +232,11 @@ builder.Services
     });
 
 // Enable authorization policies and common API infrastructure.
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options =>
+{
+    foreach (var permission in AdminPermissions.All)
+        options.AddPolicy(permission, policy => policy.RequireClaim("permission", permission));
+});
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
@@ -309,6 +321,22 @@ builder.Services.AddRateLimiter(
                 limiter.QueueLimit = 0;
             });
 
+        // Dashboard page and thumbnail requests each validate the caller's session.
+        // Keep those authenticated reads out of the shared sign-in and mutation budget.
+        options.AddPolicy("account-read", context =>
+        {
+            var subject = context.User.FindFirstValue(JwtRegisteredClaimNames.Sub);
+            var key = subject is null
+                ? $"ip:{context.Connection.RemoteIpAddress}"
+                : $"user:{subject}";
+            return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = subject is null ? 10 : 600,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+        });
+
         options.AddPolicy(
             "location-search",
             context => RateLimitPartition.GetFixedWindowLimiter(
@@ -388,7 +416,7 @@ app.UseExceptionHandler(
                         statusCode: status,
                         title: problem.Title,
                         detail: status == 500
-                            ? (app.Environment.IsDevelopment() ? error?.Message : null)
+                            ? (app.Environment.IsDevelopment() || app.Environment.IsEnvironment("Testing") ? error?.Message : null)
                             : problem.Detail,
                         extensions: new Dictionary<string, object?>
                         {
@@ -413,17 +441,18 @@ app.Use(
 // Configure the HTTP request middleware pipeline.
 // Local development uses the HTTP-only launch profile. Production should
 // terminate TLS at the host or reverse proxy and redirect HTTP requests.
-if (!app.Environment.IsDevelopment())
+if (!app.Environment.IsDevelopment() && !app.Environment.IsEnvironment("Testing"))
     app.UseHttpsRedirection();
 app.UseCors();
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
 
+AdminEndpoints.Map(app);
 app.MapHub<CommunicationsHub>("/hubs/communications");
 
 // Configure development-only features.
-if (app.Environment.IsDevelopment())
+if (app.Environment.IsDevelopment() || app.Environment.IsEnvironment("Testing"))
 {
     // Docker enables this development-only switch after SQL Server is healthy.
     // Production deployments should apply reviewed migrations through the release pipeline.
@@ -439,9 +468,10 @@ if (app.Environment.IsDevelopment())
             .MigrateAsync();
     }
 
-    if (!databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
+    if (app.Environment.IsDevelopment() &&
+        !databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
     {
-        await DevelopmentTestRunnerSeeder.VerifyConfiguredRunner(
+        await DevelopmentTestRunnerSeeder.VerifyConfiguredRunners(
             app.Services, builder.Configuration, Log.Logger);
     }
 
@@ -458,6 +488,12 @@ if (app.Environment.IsDevelopment())
 
             options.DocumentTitle = "ErrandRuns API documentation";
         });
+}
+
+if (!databaseProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase))
+{
+    await using var roleScope = app.Services.CreateAsyncScope();
+    await AdminPermissions.SeedRoles(roleScope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
 }
 
 // Health endpoint used to determine whether the API process is alive.
@@ -494,6 +530,7 @@ app.MapPost("/api/v1/payments/webhooks/paystack", async (
         HttpRequest request,
         IConfiguration configuration,
         RunnerFinanceService finance,
+        VendorWithdrawalService vendorWithdrawals,
         CustomerPaymentService customerPayments,
         CancellationToken ct) =>
     {
@@ -515,13 +552,23 @@ app.MapPost("/api/v1/payments/webhooks/paystack", async (
         if (!CryptographicOperations.FixedTimeEquals(expected, supplied)) return Results.Unauthorized();
         using var document = JsonDocument.Parse(body);
         var eventName = document.RootElement.GetProperty("event").GetString();
-        var reference = document.RootElement.GetProperty("data").GetProperty("reference").GetString();
+        var data = document.RootElement.GetProperty("data");
+        var reference = data.GetProperty("reference").GetString();
         if (!string.IsNullOrWhiteSpace(reference))
         {
             if (eventName == "charge.success")
                 await customerPayments.ReconcileSuccessfulCharge(reference, ct);
             else if (eventName is "transfer.success" or "transfer.failed" or "transfer.reversed")
-                await finance.ReconcilePayout(reference, eventName[9..], ct);
+            {
+                if (reference.StartsWith("vendor-payout-", StringComparison.Ordinal))
+                {
+                    if (data.TryGetProperty("amount", out var amount) && amount.TryGetDecimal(out var subunits) &&
+                        data.TryGetProperty("domain", out var mode) && mode.ValueKind == JsonValueKind.String &&
+                        data.TryGetProperty("currency", out var currency) && currency.ValueKind == JsonValueKind.String)
+                        await vendorWithdrawals.ReconcileWebhook(reference, eventName[9..], mode.GetString(), subunits / 100m, currency.GetString(), ct);
+                }
+                else await finance.ReconcilePayout(reference, eventName[9..], ct);
+            }
         }
         return Results.Ok();
     })
@@ -640,7 +687,7 @@ auth.MapPost(
                     return Results.Accepted(value:new TwoFactorRequired(challenge.Id,method,challenge.ExpiresAt,developmentCode));
                 }
                 await notifications.Publish(result.Account!.Id, NotificationType.System,
-                    "New sign-in", "Your ErrandRuns account was signed in with your password.", null, ct);
+                    "New sign-in", $"You just logged into your ErrandRuns account from {LoginDeviceName(httpContext)}.", null, ct);
                 return Results.Ok(await tokens.Issue(result.Account,httpContext));
             }
             return Results.Problem(
@@ -655,14 +702,17 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .AllowAnonymous();
 
-auth.MapPost("/login/2fa",async(VerifyLoginTwoFactor request,HttpContext context,ErrandRunsDbContext db,UserManager<ApplicationUser> users,IAuthenticationService accounts,JwtTokenIssuer tokens,IClock clock,IConfiguration configuration,CancellationToken ct)=>
+auth.MapPost("/login/2fa",async(VerifyLoginTwoFactor request,HttpContext context,ErrandRunsDbContext db,UserManager<ApplicationUser> users,IAuthenticationService accounts,JwtTokenIssuer tokens,IClock clock,IConfiguration configuration,INotificationPublisher notifications,CancellationToken ct)=>
 {
     var challenge=await db.LoginChallenges.SingleOrDefaultAsync(x=>x.Id==request.ChallengeId,ct)??throw new UnauthorizedAccessException("Login challenge is invalid.");
     if(!challenge.CanUse(clock.UtcNow))throw new UnauthorizedAccessException("Login challenge is expired or locked.");
     var user=await users.FindByIdAsync(challenge.UserId.ToString())??throw new UnauthorizedAccessException();
+    if (user.IsDisabled || challenge.CreatedAt <= user.LastDisabledAt) return Results.Unauthorized();
     var valid=challenge.Method=="authenticator"?await users.VerifyTwoFactorTokenAsync(user,TokenOptions.DefaultAuthenticatorProvider,request.Code):SecurityCode.Verify(configuration,challenge.Id,request.Code,challenge.CodeHash);
     if(!valid){challenge.Fail();await db.SaveChangesAsync(ct);throw new UnauthorizedAccessException("Two-factor code is incorrect.");}
-    challenge.Use(clock.UtcNow);await db.SaveChangesAsync(ct);var account=await accounts.GetAccount(user.Id,ct)??throw new UnauthorizedAccessException();return Results.Ok(await tokens.Issue(account,context,ct));
+    challenge.Use(clock.UtcNow);await db.SaveChangesAsync(ct);var account=await accounts.GetAccount(user.Id,ct)??throw new UnauthorizedAccessException();
+    await notifications.Publish(account.Id,NotificationType.System,"New sign-in",$"You just logged into your ErrandRuns account from {LoginDeviceName(context)} after two-factor verification.",null,ct);
+    return Results.Ok(await tokens.Issue(account, context, ct, challenge.CreatedAt));
 }).WithSummary("Complete a password login with SMS or authenticator code").Produces<AuthenticationResponse>().ProducesProblem(StatusCodes.Status401Unauthorized).AllowAnonymous();
 
 auth.MapGet("/security",async(ICurrentUser current,UserManager<ApplicationUser> users,CancellationToken ct)=>
@@ -703,7 +753,7 @@ auth.MapPost(
             var result = await accounts.AuthenticateGoogle(identity, request.Role, ct);
             if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
             await notifications.Publish(result.Account!.Id, NotificationType.System,
-                "New sign-in", "Your ErrandRuns account was signed in with Google.", null, ct);
+                "New sign-in", $"You just logged into your ErrandRuns account from {LoginDeviceName(httpContext)} with Google.", null, ct);
             return Results.Ok(await tokens.Issue(result.Account,httpContext));
         })
     .WithSummary("Register or sign in with Google")
@@ -714,7 +764,12 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
     .AllowAnonymous();
 
-auth.MapPost("/refresh",async(RefreshAccessToken request,HttpContext context,JwtTokenIssuer tokens,IAuthenticationService accounts,CancellationToken ct)=>Results.Ok(await tokens.Refresh(request.RefreshToken,context,accounts,ct)))
+auth.MapPost("/refresh", async (RefreshAccessToken request, HttpContext context, JwtTokenIssuer tokens,
+    IAuthenticationService accounts, CancellationToken ct) =>
+{
+    try { return Results.Ok(await tokens.Refresh(request.RefreshToken, context, accounts, ct)); }
+    catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
+})
     .WithSummary("Rotate a refresh token and issue a new device session")
     .WithDescription("Refresh tokens are single-use, stored only as SHA-256 hashes, and rotated on every call.")
     .Produces<AuthenticationResponse>().ProducesProblem(StatusCodes.Status401Unauthorized).AllowAnonymous();
@@ -723,8 +778,12 @@ auth.MapGet("/sessions",async(ICurrentUser current,HttpContext context,ErrandRun
 {
     Guid.TryParse(context.User.FindFirstValue("sid"),out var currentSession);
     var values=await db.AccountSessions.AsNoTracking().Where(x=>x.UserId==current.UserId&&x.RevokedAt==null&&x.ExpiresAt>DateTimeOffset.UtcNow).OrderByDescending(x=>x.LastSeenAt).Select(x=>new SessionDetails(x.Id,x.DeviceName,x.Platform,x.IpAddress,x.CreatedAt,x.LastSeenAt,x.ExpiresAt,x.Id==currentSession)).ToListAsync(ct);
-    return Results.Ok(values);
-}).WithSummary("List active account sessions and devices").Produces<IReadOnlyList<SessionDetails>>().RequireAuthorization();
+    return Results.Ok(values.Select(value => value with
+    {
+        IpAddress = ClientIpAddressResolver.FormatStored(value.IpAddress) ?? "Unknown"
+    }));
+}).WithSummary("List active account sessions and devices").Produces<IReadOnlyList<SessionDetails>>()
+    .RequireRateLimiting("account-read").RequireAuthorization();
 
 auth.MapDelete("/sessions/{sessionId:guid}",async(Guid sessionId,ICurrentUser current,HttpContext context,ErrandRunsDbContext db,IClock clock,CancellationToken ct)=>
 {
@@ -758,6 +817,7 @@ auth.MapGet(
     .Produces<AccountDetails>()
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .ProducesProblem(StatusCodes.Status404NotFound)
+    .RequireRateLimiting("account-read")
     .RequireAuthorization();
 
 // Update the shared customer or runner account profile.
@@ -900,30 +960,40 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .RequireAuthorization();
 
-// Start password recovery. Production delivery will use the configured email provider.
+// Start password recovery using the configured email provider.
 auth.MapPost(
         "/forgot-password",
         async (
             ForgotPassword request,
             IAuthenticationService accounts,
+            IAdminEmailSender email,
             IHostEnvironment environment,
+            ILogger<Program> logger,
             CancellationToken ct) =>
         {
             var ticket = await accounts.CreatePasswordReset(request, ct);
+            if (ticket is null) return Results.Accepted();
+            if (!email.IsEnabled) return environment.IsDevelopment() ? Results.Ok(ticket) : Results.Accepted();
 
-            // Never disclose whether an email exists. The token is returned only in
-            // Development so the flow can be tested before an email adapter is enabled.
-            return environment.IsDevelopment() && ticket is not null
-                ? Results.Ok(ticket)
-                : Results.Accepted();
+            try
+            {
+                await email.Send([ticket.Email], "Reset your ErrandRuns password",
+                    $"Enter this reset token in ErrandRuns to choose a new password:\n\n{ticket.Token}\n\nIf you did not request a reset, you can ignore this email.", ct);
+            }
+            catch (ExternalServiceException error)
+            {
+                logger.LogWarning("Password reset email provider returned status {StatusCode}.", error.StatusCode);
+            }
+            return Results.Accepted();
         })
     .WithSummary("Request a password reset")
     .WithDescription(
-        "Always returns success to prevent account enumeration. In Development, " +
+        "Sends the reset token to the account email when email delivery is enabled. In Development with email disabled, " +
         "an existing account's reset token is returned for local API testing.")
     .Produces<PasswordResetTicket>()
     .Produces(StatusCodes.Status202Accepted)
-    .AllowAnonymous();
+    .AllowAnonymous()
+    .RequireRateLimiting("sensitive");
 
 // Complete password recovery using the one-time Identity token.
 auth.MapPost(
@@ -1144,8 +1214,14 @@ runnerApi.MapPut("/location", async (UpdateRunnerLocation request, RunnerService
     .ProducesProblem(StatusCodes.Status400BadRequest)
     .ProducesProblem(StatusCodes.Status409Conflict);
 
-runnerApi.MapPost("/verification/submit", async (RunnerService service, CancellationToken ct) =>
-        Results.Ok(await service.SubmitVerification(ct)))
+runnerApi.MapPost("/verification/submit", async (RunnerService service, ICurrentUser runner,
+    INotificationPublisher notifications, CancellationToken ct) =>
+    {
+        var dashboard = await service.SubmitVerification(ct);
+        await notifications.Publish(runner.UserId, NotificationType.System, "Verification submitted",
+            "We received your runner verification request.", null, ct);
+        return Results.Ok(dashboard);
+    })
     .WithSummary("Legacy runner verification submission")
     .WithDescription("Compatibility endpoint. New clients should complete /verifications/identity and /verifications/vehicle, then call /verifications/submit.")
     .Produces<RunnerDashboard>()
@@ -1238,7 +1314,7 @@ runnerApi.MapPost("/offers/{id:guid}/decline", async (Guid id,
         return Results.NoContent();
     })
     .WithSummary("Dismiss an available errand for the current runner")
-    .WithDescription("The decision is persisted per runner and does not remove the offer for other runners.")
+    .WithDescription("The decision is persisted for this runner and errand. Matching can offer the errand to other runners.")
     .Produces(StatusCodes.Status204NoContent)
     .ProducesProblem(StatusCodes.Status404NotFound)
     .ProducesProblem(StatusCodes.Status409Conflict);
@@ -1260,7 +1336,7 @@ runnerApi.MapPost("/jobs/{id:guid}/accept", async (Guid id, ErrandService servic
 
 runnerApi.MapPost("/jobs/{id:guid}/decline", async (Guid id, ErrandService service, CancellationToken ct) =>
         Results.Ok(await service.Decline(id, ct)))
-    .WithSummary("Decline an assigned job and return online")
+    .WithSummary("Decline a pending assignment and keep the runner available")
     .Produces<ErrandSummary>();
 
 runnerApi.MapPost("/jobs/{id:guid}/start-journey", async (Guid id, ErrandService service, CancellationToken ct) =>
@@ -1321,29 +1397,70 @@ runnerApi.MapPost("/payouts", async (RequestPayout request, HttpContext context,
 
 var runnerVerificationAdmin = app.MapGroup("/api/v1/admin/runner-verifications")
     .WithTags("Runner verification administration")
-    .RequireAuthorization(policy => policy.RequireRole("Admin"));
+    .RequireAuthorization(policy => policy.RequireClaim("permission", AdminPermissions.RunnerReview));
 
 runnerVerificationAdmin.MapGet("/", async (int? page, int? pageSize,
-        RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.Pending(page ?? 1, pageSize ?? 20, ct)))
+    RunnerVerificationService service, CancellationToken ct) =>
+    {
+        var pending = await service.Pending(page ?? 1, pageSize ?? 20, ct);
+        return Results.Ok(pending with { Items = pending.Items.Select(item => item with
+        {
+            IdentityDocumentUrl = item.HasIdentityDocument ? $"/api/v1/admin/runner-verifications/{item.RunnerId:D}/documents/identity" : null,
+            OwnershipDocumentUrl = item.HasOwnershipDocument ? $"/api/v1/admin/runner-verifications/{item.RunnerId:D}/documents/ownership" : null
+        }).ToArray() });
+    })
     .WithSummary("List submitted runner verifications")
     .Produces<PagedRunnerVerifications>();
 
+runnerVerificationAdmin.MapGet("/{runnerId:guid}/documents/{kind}", async (Guid runnerId, string kind,
+    HttpContext http, RunnerVerificationService service, CancellationToken ct) =>
+{
+    if (kind is not ("identity" or "ownership")) return Results.NotFound();
+    var document = await service.ReadDocument(runnerId, kind == "identity", ct);
+    if (document is null) return Results.NotFound();
+    http.Response.Headers.CacheControl = "private, no-store";
+    return Results.File(document.Data, document.ContentType);
+}).WithSummary("Read a private verification document");
+
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/review", async (Guid runnerId,
+        ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
         RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.BeginReview(runnerId, ct)))
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var result = await service.BeginReview(runnerId, ct);
+        AdminEndpoints.RecordAudit(db, Guid.Parse(principal.FindFirstValue("sub")!),
+            "runner.review.begin", "runner", runnerId.ToString("D"), "Runner verification moved to review.", http);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return Results.Ok(result);
+    })
     .WithSummary("Mark a verification as under review")
     .Produces<RunnerVerificationDetails>();
 
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/approve", async (Guid runnerId,
+        ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
         RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.Approve(runnerId, ct)))
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var result = await service.Approve(runnerId, ct);
+        AdminEndpoints.RecordAudit(db, Guid.Parse(principal.FindFirstValue("sub")!),
+            "runner.approve", "runner", runnerId.ToString("D"), "Runner verification approved.", http);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return Results.Ok(result);
+    })
     .WithSummary("Approve runner identity, vehicle, and background verification")
     .Produces<RunnerVerificationDetails>();
 
 runnerVerificationAdmin.MapPost("/{runnerId:guid}/reject", async (Guid runnerId,
-        ReviewRunnerVerification request, RunnerVerificationService service, CancellationToken ct) =>
-        Results.Ok(await service.Reject(runnerId, request.Reason, ct)))
+        ReviewRunnerVerification request, ClaimsPrincipal principal, HttpContext http, ErrandRunsDbContext db,
+        RunnerVerificationService service, CancellationToken ct) =>
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var result = await service.Reject(runnerId, request.Reason, ct);
+        AdminEndpoints.RecordAudit(db, Guid.Parse(principal.FindFirstValue("sub")!),
+            "runner.reject", "runner", runnerId.ToString("D"), $"Runner verification rejected: {request.Reason}", http);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return Results.Ok(result);
+    })
     .WithSummary("Reject runner verification with a reason")
     .Produces<RunnerVerificationDetails>();
 
@@ -1364,6 +1481,8 @@ reviewsApi.MapGet("/users/{userId:guid}/reviews",async(Guid userId,int? offset,i
     .WithSummary("List paginated reviews received by a customer or runner").Produces<PagedReviews>();
 
 // Customer-owned errand endpoints.
+ErrandImageEndpoints.MapUpload(app);
+
 var errands = app
     .MapGroup("/api/v1/errands")
     .RequireAuthorization();
@@ -1399,15 +1518,43 @@ marketplace.MapPost("/orders",async(PlaceVendorOrder request,VendorMarketplaceSe
   .WithDescription("Creates an order and a PendingPayment errand. Use the returned errandId with the existing payment checkout endpoint; after payment it becomes available to nearby runners.")
   .Produces<VendorOrderDetails>(StatusCodes.Status201Created).ProducesProblem(StatusCodes.Status400BadRequest)
   .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapPost("/orders/estimate",async(PlaceVendorOrder request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.EstimateOrder(request,ct)))
+    .WithSummary("Estimate marketplace merchandise, platform delivery fee, and total before creating an order")
+    .WithDescription("Uses the vendor-to-customer route, Lagos time/traffic, grocery or food category, perishable handling, active promotions, and current product prices. The estimate does not reserve stock.")
+    .Produces<MarketplaceEstimate>().RequireAuthorization(policy=>policy.RequireRole("Customer"));
 marketplace.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(false,page??1,pageSize??20,ct)))
     .WithSummary("List the signed-in customer's grocery and meal orders").Produces<PagedVendorOrders>()
     .RequireAuthorization(policy=>policy.RequireRole("Customer"));
 marketplace.MapGet("/orders/{id:guid}/tracking",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TrackOrder(id,false,ct)))
     .WithSummary("Track a customer's vendor order and linked delivery errand").Produces<MarketplaceOrderTracking>()
     .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapPut("/orders/{id:guid}",async(Guid id,PlaceVendorOrder request,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.UpdateCustomerOrder(id,request,ct)))
+    .WithSummary("Replace an unpaid marketplace order's cart and delivery address")
+    .WithDescription("Only Placed orders whose linked errand is PendingPayment can be changed. Atomically releases old stock, reserves replacement stock, recalculates promotions and platform fee, updates the linked errand, and invalidates the previous pending checkout.")
+    .Produces<VendorOrderDetails>().RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapGet("/vendors/{vendorId:guid}/promotions",async(Guid vendorId,int? page,int? pageSize,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.Promotions(vendorId,false,page??1,pageSize??20,ct)))
+    .WithSummary("List a vendor's currently active product promotions").Produces<PagedVendorPromotions>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapGet("/wishlist",async(int? page,int? pageSize,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.Wishlist(page??1,pageSize??20,ct)))
+    .WithSummary("List the signed-in customer's wishlisted products").Produces<PagedWishlist>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapPost("/wishlist/{productId:guid}",async(Guid productId,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.AddWishlist(productId,ct)))
+    .WithSummary("Add a product to the customer wishlist; repeated calls are idempotent").Produces<WishlistProductDetails>()
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
+marketplace.MapDelete("/wishlist/{productId:guid}",async(Guid productId,MarketplaceEngagementService service,CancellationToken ct)=>{await service.RemoveWishlist(productId,ct);return Results.NoContent();})
+    .WithSummary("Remove a product from the customer wishlist").Produces(StatusCodes.Status204NoContent)
+    .RequireAuthorization(policy=>policy.RequireRole("Customer"));
 
 var vendorDashboard=app.MapGroup("/api/v1/vendors/me").WithTags("Vendor dashboard")
     .RequireAuthorization(policy=>policy.RequireRole("Vendor"));
+VendorVerificationEndpoints.MapVendor(vendorDashboard);
+VendorFinanceEndpoints.Map(vendorDashboard);
+vendorDashboard.MapDelete("/account",async([FromBody] DeleteAccountRequest request,ICurrentUser current,IAuthenticationService accounts,CancellationToken ct)=>
+    {await accounts.DeleteAccount(current.UserId,request,ct);return Results.NoContent();})
+    .WithSummary("Delete the signed-in vendor account")
+    .WithDescription("Requires the current password. Rejects deletion when open errands, unsettled payouts/earnings, or marketplace order history must be retained. When safe, removes the vendor profile/catalogue, invalidates login, and retains required financial/audit records.")
+    .Produces(StatusCodes.Status204NoContent).ProducesProblem(StatusCodes.Status409Conflict)
+    .RequireRateLimiting("sensitive");
 vendorDashboard.MapPost("/profile",async(CreateVendor request,VendorMarketplaceService service,CancellationToken ct)=>Results.Created("/api/v1/vendors/me",await service.CreateVendor(request,ct)))
     .WithSummary("Create the vendor's grocery store or restaurant profile").Produces<VendorDetails>(StatusCodes.Status201Created);
 vendorDashboard.MapGet("/profile",async(VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.GetMine(ct)))
@@ -1437,6 +1584,14 @@ vendorDashboard.MapDelete("/products/{id:guid}/image",async(Guid id,VendorMarket
     .WithSummary("Remove a product image").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapDelete("/products/{id:guid}",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>{await service.DeleteProduct(id,ct);return Results.NoContent();})
     .WithSummary("Delete a product").Produces(StatusCodes.Status204NoContent);
+vendorDashboard.MapGet("/promotions",async(int? page,int? pageSize,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.MyPromotions(page??1,pageSize??20,ct)))
+    .WithSummary("List all vendor promotions including scheduled, inactive, and expired offers").Produces<PagedVendorPromotions>();
+vendorDashboard.MapPost("/promotions",async(SaveVendorPromotion request,MarketplaceEngagementService service,CancellationToken ct)=>Results.Created("",await service.CreatePromotion(request,ct)))
+    .WithSummary("Create a time-bounded promotional price for a store product").Produces<VendorPromotionDetails>(StatusCodes.Status201Created);
+vendorDashboard.MapPut("/promotions/{id:guid}",async(Guid id,SaveVendorPromotion request,MarketplaceEngagementService service,CancellationToken ct)=>Results.Ok(await service.UpdatePromotion(id,request,ct)))
+    .WithSummary("Update a product promotion").Produces<VendorPromotionDetails>();
+vendorDashboard.MapDelete("/promotions/{id:guid}",async(Guid id,MarketplaceEngagementService service,CancellationToken ct)=>{await service.DeletePromotion(id,ct);return Results.NoContent();})
+    .WithSummary("Delete a product promotion").Produces(StatusCodes.Status204NoContent);
 vendorDashboard.MapGet("/orders",async(int? page,int? pageSize,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.MyOrders(true,page??1,pageSize??20,ct)))
     .WithSummary("List orders received by the vendor").Produces<PagedVendorOrders>();
 vendorDashboard.MapGet("/orders/{id:guid}/tracking",async(Guid id,VendorMarketplaceService service,CancellationToken ct)=>Results.Ok(await service.TrackOrder(id,true,ct)))
@@ -1452,7 +1607,7 @@ customerRunnerDiscovery.MapGet("/nearby", async (decimal latitude, decimal longi
         Results.Ok(await service.Nearby(latitude, longitude, radiusKm ?? 15m,
             specialties, page ?? 1, pageSize ?? 20, ct)))
     .WithSummary("List verified online runners near a customer")
-    .WithDescription("Uses a database bounding-box prefilter and exact Haversine distance. Repeat the specialties query parameter to match any selected specialty. Only runner locations updated in the last five minutes are included; exact coordinates are not disclosed.")
+    .WithDescription("Uses distance and locations updated in the last 15 minutes. Repeat the specialties query parameter to match any selected specialty. Exact coordinates are not disclosed.")
     .Produces<PagedNearbyRunners>()
     .ProducesProblem(StatusCodes.Status400BadRequest);
 
@@ -1693,8 +1848,8 @@ errands.MapPost(
     .WithTags("Errands")
     .WithSummary("Match an errand to a runner")
     .WithDescription(
-        "Finds an available runner and assigns them to the customer-owned " +
-        "errand. The errand must already have confirmed payment.")
+        "Offers a paid errand to an available runner who has not declined it. " +
+        "The runner stays available until they accept.")
     .Produces<ErrandSummary>()
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -1770,6 +1925,13 @@ errands.MapPost(
         policy => policy.RequireRole("Runner"));
 
 // Start the web application and begin accepting HTTP requests.
+static string LoginDeviceName(HttpContext context)
+{
+    var device = context.Request.Headers["X-Device-Name"].ToString().Trim();
+    if (string.IsNullOrWhiteSpace(device)) device = "this device";
+    return device.Length <= 120 ? device : device[..120];
+}
+
 app.Run();
 
 /// <summary>
@@ -1777,8 +1939,15 @@ app.Run();
 /// </summary>
 public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbContext db,IClock clock)
 {
-    public async Task<AuthenticationResponse> Issue(AccountDetails account,HttpContext context,CancellationToken ct=default)
+    public async Task<AuthenticationResponse> Issue(AccountDetails account, HttpContext context,
+        CancellationToken ct = default, DateTimeOffset? authorizedAt = null)
     {
+        var issuedAt = clock.UtcNow;
+        var verifiedAt = authorizedAt ?? issuedAt;
+        if (!await db.Users.AnyAsync(user => user.Id == account.Id && !user.IsDisabled &&
+                (user.LastDisabledAt == null || verifiedAt > user.LastDisabledAt), ct))
+            throw new UnauthorizedAccessException("Account is inactive.");
+
         // Read JWT configuration values.
         var jwt = configuration.GetSection("Jwt");
 
@@ -1794,13 +1963,23 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
         var refreshToken=WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(48));
         var session=new AccountSession(Guid.NewGuid(),account.Id,Hash(refreshToken),
             context.Request.Headers["X-Device-Name"].ToString(),context.Request.Headers["X-Device-Platform"].ToString(),
-            context.Request.Headers.UserAgent.ToString(),context.Connection.RemoteIpAddress?.ToString()??"Unknown",clock.UtcNow,refreshExpiresAt);
+            context.Request.Headers.UserAgent.ToString(),ClientIpAddressResolver.Format(context.Connection.RemoteIpAddress)??"Unknown",issuedAt,refreshExpiresAt);
         db.AccountSessions.Add(session);await db.SaveChangesAsync(ct);
 
-        // Create the claims that will be embedded in the JWT.
-        var claims =
-            new[]
-            {
+        // Carry all Identity roles and their IAM permission grants in the token.
+        // This permits a staff account to retain its Customer/Runner role while
+        // receiving a narrowly scoped administrative role.
+        var roleRows = await db.UserRoles.Where(link => link.UserId == account.Id)
+            .Join(db.Roles, link => link.RoleId, role => role.Id,
+                (link, role) => new { role.Id, role.Name }).ToListAsync(ct);
+        var roleNames = roleRows.Select(x => x.Name!).Distinct(StringComparer.Ordinal).ToArray();
+        var permissionValues = roleRows.Count == 0
+            ? []
+            : await db.RoleClaims.Where(claim => roleRows.Select(role => role.Id).Contains(claim.RoleId) &&
+                    claim.ClaimType == "permission")
+                .Select(claim => claim.ClaimValue!).Distinct().ToArrayAsync(ct);
+        var claims = new List<Claim>
+        {
                 new Claim(
                     JwtRegisteredClaimNames.Sub,
                     account.Id.ToString()),
@@ -1813,12 +1992,12 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
                     JwtRegisteredClaimNames.Email,
                     account.Email),
 
-                new Claim(
-                    "role",
-                    account.Role),
                 new Claim("sid",session.Id.ToString()),
                 new Claim(JwtRegisteredClaimNames.Jti,Guid.NewGuid().ToString())
-            };
+        };
+        claims.AddRange(roleNames.Select(role => new Claim("role", role)));
+        claims.AddRange(permissionValues.Where(value => value is not null)
+            .Select(value => new Claim("permission", value!)));
 
         // Create the JWT and sign it using the configured symmetric key.
         var token =
@@ -1849,8 +2028,11 @@ public sealed class JwtTokenIssuer(IConfiguration configuration,ErrandRunsDbCont
         var session=await db.AccountSessions.SingleOrDefaultAsync(x=>x.RefreshTokenHash==hash,ct);
         if(session is null||!session.IsActive(now))throw new UnauthorizedAccessException("Refresh token is invalid or expired.");
         var account=await accounts.GetAccount(session.UserId,ct)??throw new UnauthorizedAccessException();
+        if (account.IsDisabled || !await db.Users.AnyAsync(user => user.Id == session.UserId && !user.IsDisabled &&
+                (user.LastDisabledAt == null || session.CreatedAt > user.LastDisabledAt), ct))
+            throw new UnauthorizedAccessException("Account or session is inactive.");
         session.Revoke(now);await db.SaveChangesAsync(ct);
-        return await Issue(account,context,ct);
+        return await Issue(account, context, ct, session.CreatedAt);
     }
     public static string Hash(string token)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 }

@@ -2,7 +2,7 @@ using ErrandRuns.Domain.Common;
 
 namespace ErrandRuns.Domain.Communications;
 
-public enum NotificationType { ErrandUpdate, NewAssignment, Message, Call, Payment, System }
+public enum NotificationType { ErrandUpdate, NewAssignment, Message, Call, Payment, System, Announcement }
 public enum VoiceCallStatus { Ringing, Active, Declined, Ended, Missed }
 
 public sealed class UserNotification

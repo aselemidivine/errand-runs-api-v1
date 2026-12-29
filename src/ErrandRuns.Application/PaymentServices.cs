@@ -13,7 +13,8 @@ public sealed class CustomerPaymentService(
     IAuthenticationService accounts,
     INotificationPublisher notifications,
     ICurrentUser current,
-    IClock clock)
+    IClock clock,
+    IVendorMarketplaceRepository? marketplace = null)
 {
     public async Task<ErrandPaymentDetails> Initialize(
         Guid errandId,
@@ -23,6 +24,16 @@ public sealed class CustomerPaymentService(
     {
         EnsureCustomer();
         var errand = await OwnedErrand(errandId, ct);
+        return await InitializePayment(errand, request, idempotencyKey, false, ct);
+    }
+
+    public async Task<ErrandPaymentDetails> InitializeForAdmin(Guid errandId, InitializeErrandPayment request,
+        string? idempotencyKey, CancellationToken ct) =>
+        await InitializePayment(await FindErrand(errandId, ct), request, idempotencyKey, true, ct);
+
+    private async Task<ErrandPaymentDetails> InitializePayment(Errand errand, InitializeErrandPayment request,
+        string? idempotencyKey, bool reserveForAdmin, CancellationToken ct)
+    {
         if (errand.Status != ErrandStatus.PendingPayment)
             throw new DomainException("Only an errand awaiting payment can be paid.");
 
@@ -30,16 +41,21 @@ public sealed class CustomerPaymentService(
         var key = NormalizeIdempotencyKey(idempotencyKey);
         var payment = await payments.FindByIdempotencyKey(key, ct);
         if (payment is not null &&
-            (payment.CustomerId != current.UserId || payment.ErrandId != errandId))
+            (payment.CustomerId != errand.CustomerId || payment.ErrandId != errand.Id))
             throw new DomainException("Idempotency-Key has already been used for another payment.");
 
-        payment ??= await payments.FindCurrentForErrand(errandId, ct);
+        payment ??= await payments.FindCurrentForErrand(errand.Id, ct);
+        if (reserveForAdmin && !errand.RequiresManualAssignment)
+        {
+            errand.RequireManualAssignment();
+            await payments.Save(ct);
+        }
         if (payment is null)
         {
             payment = new Payment(
                 Guid.NewGuid(),
                 errand.Id,
-                current.UserId,
+                errand.CustomerId,
                 new Money(errand.TotalEstimate, errand.Currency),
                 key,
                 clock.UtcNow);
@@ -51,7 +67,7 @@ public sealed class CustomerPaymentService(
             !string.IsNullOrWhiteSpace(payment.ProviderReference))
             return Map(payment);
 
-        var account = await accounts.GetAccount(current.UserId, ct)
+        var account = await accounts.GetAccount(errand.CustomerId, ct)
             ?? throw new KeyNotFoundException("Customer account was not found.");
         var intent = await gateway.CreateIntent(
             payment.Id,
@@ -68,7 +84,7 @@ public sealed class CustomerPaymentService(
             intent.AccessCode,
             clock.UtcNow);
         await payments.Save(ct);
-        await notifications.Publish(current.UserId, NotificationType.Payment,
+        await notifications.Publish(errand.CustomerId, NotificationType.Payment,
             "Checkout started", "Complete the payment to begin runner matching.", errand.Id, ct);
         return Map(payment, intent.DevelopmentMode);
     }
@@ -114,6 +130,22 @@ public sealed class CustomerPaymentService(
         if (errand is null) return;
         await VerifyAndApply(payment, errand, ct);
     }
+
+    public async Task<ErrandPaymentDetails> VerifyForAdmin(Guid errandId, Guid paymentId, CancellationToken ct)
+    {
+        var errand = await FindErrand(errandId, ct);
+        var payment = await FindPayment(errandId, paymentId, errand.CustomerId, ct);
+        await VerifyAndApply(payment, errand, ct);
+        return Map(payment);
+    }
+
+    public async Task<ErrandPaymentDetails> GetCurrentForAdmin(Guid errandId, CancellationToken ct)
+    {
+        var errand = await FindErrand(errandId, ct);
+        var payment = await payments.FindCurrentForErrand(errandId, ct) ?? throw new KeyNotFoundException("Payment not found.");
+        if (payment.CustomerId != errand.CustomerId) throw new UnauthorizedAccessException();
+        return Map(payment);
+    }
     public async Task<PaymentCallbackResult> ReconcileCallback(string providerReference,CancellationToken ct)
     {
         if(string.IsNullOrWhiteSpace(providerReference)||providerReference.Length>160)throw new ArgumentException("A valid payment reference is required.");
@@ -137,7 +169,7 @@ public sealed class CustomerPaymentService(
 
         if (result.Succeeded)
         {
-            payment.Confirm(result.Reference, clock.UtcNow);
+            payment.Confirm(result.Reference, clock.UtcNow, result.ProviderEnvironment);
             if (errand.Status == ErrandStatus.PendingPayment) errand.ConfirmPayment();
             else if (errand.Status != ErrandStatus.PaymentConfirmed)
                 throw new DomainException("The errand can no longer accept this payment.");
@@ -149,7 +181,14 @@ public sealed class CustomerPaymentService(
                 "Your errand payment was confirmed and runner matching can begin.",
                 payment.ErrandId,
                 ct);
-            await NotifyNearbyRunners(errand, ct);
+            var vendorOwnerId = marketplace is null
+                ? null
+                : await marketplace.FindVendorOwnerForErrand(payment.ErrandId, ct);
+            if (vendorOwnerId is Guid vendorId)
+                await notifications.Publish(vendorId,NotificationType.Payment,
+                    "Marketplace order paid","Customer payment was confirmed. You can begin preparing the order.",
+                    payment.ErrandId,ct);
+            if (!errand.RequiresManualAssignment) await NotifyNearbyRunners(errand, ct);
         }
         else if (result.IsFinalFailure)
         {
@@ -184,17 +223,22 @@ public sealed class CustomerPaymentService(
 
     private async Task<Errand> OwnedErrand(Guid id, CancellationToken ct)
     {
-        var errand = await errands.Find(id, ct)
-            ?? throw new KeyNotFoundException("Errand not found.");
+        var errand = await FindErrand(id, ct);
         if (errand.CustomerId != current.UserId) throw new UnauthorizedAccessException();
         return errand;
     }
 
-    private async Task<Payment> OwnedPayment(Guid errandId, Guid paymentId, CancellationToken ct)
+    private async Task<Errand> FindErrand(Guid id, CancellationToken ct) =>
+        await errands.Find(id, ct) ?? throw new KeyNotFoundException("Errand not found.");
+
+    private Task<Payment> OwnedPayment(Guid errandId, Guid paymentId, CancellationToken ct) =>
+        FindPayment(errandId, paymentId, current.UserId, ct);
+
+    private async Task<Payment> FindPayment(Guid errandId, Guid paymentId, Guid customerId, CancellationToken ct)
     {
         var payment = await payments.Find(paymentId, ct)
             ?? throw new KeyNotFoundException("Payment not found.");
-        if (payment.CustomerId != current.UserId || payment.ErrandId != errandId)
+        if (payment.CustomerId != customerId || payment.ErrandId != errandId)
             throw new UnauthorizedAccessException();
         return payment;
     }
