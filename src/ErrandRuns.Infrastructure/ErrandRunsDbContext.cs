@@ -18,6 +18,7 @@ namespace ErrandRuns.Infrastructure;
 public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> options) : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>(options)
 {
     public DbSet<Vendor> Vendors => Set<Vendor>();
+    public DbSet<ErrandImage> ErrandImages => Set<ErrandImage>();
     public DbSet<VendorVerification> VendorVerifications => Set<VendorVerification>();
     public DbSet<VendorProduct> VendorProducts => Set<VendorProduct>();
     public DbSet<VendorOrder> VendorOrders => Set<VendorOrder>();
@@ -49,7 +50,7 @@ public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> op
         });
         // Keep identity data separate from operational errand data. This also
         // makes retention and access policies easier to apply independently.
-        b.Entity<ApplicationUser>(e => { e.ToTable("Users", "identity"); e.Property(x => x.DisplayName).HasMaxLength(120); e.Property(x => x.PhoneNumber).HasMaxLength(32); e.Property(x => x.Bio).HasMaxLength(300); e.Property(x => x.ProfilePictureContentType).HasMaxLength(32); e.HasIndex(x => x.PhoneNumber).IsUnique().HasFilter("[PhoneNumber] IS NOT NULL"); });
+        b.Entity<ApplicationUser>(e => { e.ToTable("Users", "identity"); e.Property(x => x.DisplayName).HasMaxLength(120); e.Property(x => x.PhoneNumber).HasMaxLength(32); e.Property(x => x.Bio).HasMaxLength(300); e.Property(x => x.ProfilePictureContentType).HasMaxLength(32); e.HasIndex(x => x.PhoneNumber).IsUnique().HasFilter("[PhoneNumber] IS NOT NULL"); e.HasIndex(x => new { x.JoinedAt, x.Id }).IsDescending(true, false); });
         b.Entity<IdentityRole<Guid>>().ToTable("Roles", "identity");
         b.Entity<IdentityUserRole<Guid>>().ToTable("UserRoles", "identity");
         b.Entity<IdentityUserClaim<Guid>>().ToTable("UserClaims", "identity");
@@ -60,6 +61,14 @@ public sealed class ErrandRunsDbContext(DbContextOptions<ErrandRunsDbContext> op
         b.Entity<SavedLocation>(e => { e.ToTable("SavedLocations", "identity"); e.HasKey(x => x.Id); e.Property(x => x.Label).HasMaxLength(60); e.Property(x => x.Address).HasMaxLength(500); e.Property(x => x.Latitude).HasPrecision(9, 6); e.Property(x => x.Longitude).HasPrecision(9, 6); e.Property(x => x.Landmark).HasMaxLength(240); e.Property(x => x.DeliveryInstructions).HasMaxLength(1000); e.Property(x => x.GooglePlaceId).HasMaxLength(255); e.Property(x => x.AddressComponentsJson).HasMaxLength(16000); e.HasIndex(x => new { x.UserId, x.UpdatedAt }); e.HasIndex(x => new { x.UserId, x.IsDefault }).IsUnique().HasFilter("[IsDefault] = 1"); e.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade); e.HasMany(x => x.PreferredCategories).WithOne().HasForeignKey(x => x.SavedLocationId).OnDelete(DeleteBehavior.Cascade); e.Navigation(x => x.PreferredCategories).UsePropertyAccessMode(PropertyAccessMode.Field); });
         b.Entity<SavedLocationCategory>(e => { e.ToTable("SavedLocationCategories", "identity"); e.HasKey(x => new { x.SavedLocationId, x.Category }); });
         b.Entity<Errand>(e => { e.ToTable("Errands"); e.HasKey(x => x.Id); e.Property(x => x.Title).HasMaxLength(160); e.Property(x => x.PreferredProvider).HasMaxLength(160); e.Property(x => x.SpecialInstructions).HasMaxLength(1000); e.Property(x => x.CompletionCodeHash).HasMaxLength(128); e.Property(x => x.MerchandiseEstimate).HasPrecision(18, 2); e.Property(x => x.ServiceFee).HasPrecision(18, 2); e.Property(x=>x.PackageWeightKg).HasPrecision(8,2); e.Property(x => x.Currency).HasMaxLength(3); e.Ignore(x => x.TotalEstimate); e.Property(x => x.RowVersion).IsRowVersion(); e.HasIndex(x => new { x.CustomerId, x.CreatedAt }); e.OwnsMany(x => x.Stops, s => { s.ToTable("ErrandStops"); s.WithOwner().HasForeignKey("ErrandId"); s.HasKey(x => x.Id); s.Property(x => x.Id).ValueGeneratedNever(); s.HasIndex("ErrandId", nameof(ErrandStop.Sequence)).IsUnique(); s.Property(x => x.Address).HasMaxLength(500); s.OwnsOne(x => x.Location, g => { g.Property(x => x.Latitude).HasPrecision(9, 6); g.Property(x => x.Longitude).HasPrecision(9, 6); }); }); e.OwnsMany(x => x.Items, i => { i.ToTable("ErrandItems"); i.WithOwner().HasForeignKey("ErrandId"); i.HasKey(x => x.Id); i.Property(x => x.Id).ValueGeneratedNever(); i.Property(x => x.Name).HasMaxLength(160); i.Property(x => x.Unit).HasMaxLength(40); i.Property(x => x.EstimatedUnitPrice).HasPrecision(18, 2); }); });
+        b.Entity<ErrandImage>(e =>
+        {
+            e.ToTable("ErrandImages", "app");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.ContentType).HasMaxLength(40);
+            e.HasIndex(x => new { x.ErrandId, x.CreatedAt });
+            e.HasOne<Errand>().WithMany().HasForeignKey(x => x.ErrandId).OnDelete(DeleteBehavior.Cascade);
+        });
         b.Entity<RunnerProfile>(e => { e.ToTable("RunnerProfiles", "runners"); e.HasKey(x => x.UserId); e.Property(x => x.Rating).HasPrecision(3, 2); e.Property(x => x.CurrentLatitude).HasPrecision(9, 6); e.Property(x => x.CurrentLongitude).HasPrecision(9, 6); e.HasIndex(x => x.Status); e.HasIndex(x => new { x.Status, x.LocationUpdatedAt, x.CurrentLatitude, x.CurrentLongitude }); e.HasOne<ApplicationUser>().WithOne().HasForeignKey<RunnerProfile>(x => x.UserId).OnDelete(DeleteBehavior.Cascade); });
         b.Entity<RunnerSpecialization>(e=>{e.ToTable("RunnerSpecializations","runners");e.HasKey(x=>new{x.RunnerId,x.Specialty});e.HasIndex(x=>x.Specialty);e.HasOne<RunnerProfile>().WithMany(x=>x.Specializations).HasForeignKey(x=>x.RunnerId).OnDelete(DeleteBehavior.Cascade);});
         b.Entity<RunnerDeclinedOffer>(e => { e.ToTable("RunnerDeclinedOffers", "runners"); e.HasKey(x => new { x.RunnerId, x.ErrandId }); e.HasIndex(x => new { x.RunnerId, x.DeclinedAt }); e.HasOne<RunnerProfile>().WithMany().HasForeignKey(x => x.RunnerId).OnDelete(DeleteBehavior.Cascade); e.HasOne<Errand>().WithMany().HasForeignKey(x => x.ErrandId).OnDelete(DeleteBehavior.Cascade); });

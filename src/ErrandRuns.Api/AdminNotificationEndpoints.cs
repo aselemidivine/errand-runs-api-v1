@@ -39,7 +39,7 @@ internal static class AdminNotificationEndpoints
         }).WithSummary("Get a platform notification").Produces<AdminNotification>();
     }
 
-    private static IQueryable<FeedRow> Feed(ErrandRunsDbContext db)
+    internal static IQueryable<FeedRow> Feed(ErrandRunsDbContext db)
     {
         // Match only established operational events. The admin payload contains no private notification bodies.
         var published = db.Notifications.AsNoTracking().Where(x =>
@@ -65,6 +65,17 @@ internal static class AdminNotificationEndpoints
             CreatedAt = x.CreatedAt, ResourceId = x.Id, ErrandId = null, AuditResourceId = null
         });
 
+        var vendorSubmissions = from notification in db.Notifications.AsNoTracking()
+                                join vendor in db.Vendors on notification.RecipientId equals vendor.OwnerId
+                                where notification.Type == NotificationType.System &&
+                                    notification.Title == VendorVerificationEndpoints.SubmissionTitle
+                                select new FeedRow
+                                {
+                                    Id = notification.Id, Category = AdminNotificationCategory.Vendor,
+                                    Title = notification.Title, CreatedAt = notification.CreatedAt,
+                                    ResourceId = vendor.Id, ErrandId = null, AuditResourceId = null
+                                };
+
         var administrativeActions = db.AdminAuditEvents.AsNoTracking()
             .Where(x => x.Action == "vendor.approve" || x.Action == "vendor.reject" || x.Action == "errand.cancel")
             .Select(x => new FeedRow
@@ -81,7 +92,7 @@ internal static class AdminNotificationEndpoints
             CreatedAt = x.ResolvedAt ?? x.OpenedAt, ResourceId = x.Id, ErrandId = x.ErrandId, AuditResourceId = null
         });
 
-        return published.Concat(vendorRegistrations).Concat(administrativeActions).Concat(disputes);
+        return published.Concat(vendorRegistrations).Concat(vendorSubmissions).Concat(administrativeActions).Concat(disputes);
     }
 
     private static AdminNotification MapRow(FeedRow row)
@@ -98,7 +109,7 @@ internal static class AdminNotificationEndpoints
             resourceType == "errand" ? resourceId : row.ErrandId);
     }
 
-    private sealed class FeedRow
+    internal sealed class FeedRow
     {
         public Guid Id { get; init; }
         public AdminNotificationCategory Category { get; init; }

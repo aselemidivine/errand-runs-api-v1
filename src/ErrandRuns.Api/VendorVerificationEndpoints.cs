@@ -1,5 +1,6 @@
 using ErrandRuns.Application;
 using ErrandRuns.Domain.Common;
+using ErrandRuns.Domain.Communications;
 using ErrandRuns.Domain.Vendors;
 using ErrandRuns.Infrastructure;
 using Microsoft.Data.SqlClient;
@@ -9,17 +10,21 @@ namespace ErrandRuns.Api;
 
 internal static class VendorVerificationEndpoints
 {
+    internal const string SubmissionTitle = "Vendor verification submitted";
+
     public static void MapVendor(RouteGroupBuilder vendorDashboard)
     {
         var verification = vendorDashboard.MapGroup("/verification");
         verification.MapGet("", async (ICurrentUser actor, ErrandRunsDbContext db, CancellationToken ct) =>
         {
-            var entry = await Details(db).SingleOrDefaultAsync(x => x.OwnerId == actor.UserId, ct)
+            var entry = await Details(db.VendorVerifications, db.Vendors.Where(x => x.OwnerId == actor.UserId))
+                .SingleOrDefaultAsync(ct)
                 ?? throw new KeyNotFoundException("Vendor verification has not been submitted.");
             return Results.Ok(entry with { DocumentUrl = $"/api/v1/vendors/me/verification/document/{entry.SubmissionId:D}" });
         }).Produces<VendorVerificationDetails>();
 
-        verification.MapPost("", async (HttpRequest request, ICurrentUser actor, ErrandRunsDbContext db, CancellationToken ct) =>
+        verification.MapPost("", async (HttpRequest request, ICurrentUser actor, ErrandRunsDbContext db,
+            INotificationPublisher notifications, CancellationToken ct) =>
         {
             var vendor = await db.Vendors.SingleOrDefaultAsync(x => x.OwnerId == actor.UserId, ct)
                 ?? throw new KeyNotFoundException("Create a vendor profile before submitting verification.");
@@ -38,7 +43,11 @@ internal static class VendorVerificationEndpoints
             }
 
             entry.Submit(legalBusinessName, registrationNumber, document.Data, document.ContentType, DateTimeOffset.UtcNow);
-            try { await Save(db, ct); }
+            try
+            {
+                await Publish(notifications, vendor.OwnerId, SubmissionTitle,
+                    "We received your vendor verification and will notify you when it has been reviewed.", ct);
+            }
             catch (DbUpdateException error) when (error.InnerException is SqlException { Number: 2601 or 2627 })
             { throw new DomainException("A verification submission already exists. Reload its status."); }
 
@@ -63,19 +72,19 @@ internal static class VendorVerificationEndpoints
             ErrandRunsDbContext db, CancellationToken ct) =>
         {
             if (status is { } filter && !Enum.IsDefined(filter)) throw new ArgumentException("Invalid verification status.");
-            var query = Details(db);
+            var query = db.VendorVerifications.AsNoTracking();
             if (status is { } value) query = query.Where(x => x.Status == value);
             var number = Math.Max(1, page ?? 1);
             var size = Math.Clamp(pageSize ?? 20, 1, 100);
             var skip = (int)Math.Min((long)(number - 1) * size, int.MaxValue);
             var total = await query.CountAsync(ct);
-            var items = await query.OrderByDescending(x => x.SubmittedAt).ThenBy(x => x.VendorId)
-                .Skip(skip).Take(size).ToListAsync(ct);
+            var items = await Details(query, db.Vendors, (skip, size)).ToListAsync(ct);
             return Results.Ok(new AdminPage<VendorVerificationDetails>(items.Select(WithAdminDocument).ToArray(), number, size, total));
         }).Produces<AdminPage<VendorVerificationDetails>>();
 
         queue.MapGet("/{vendorId:guid}", async (Guid vendorId, ErrandRunsDbContext db, CancellationToken ct) =>
-            Results.Ok(WithAdminDocument(await Details(db).SingleOrDefaultAsync(x => x.VendorId == vendorId, ct)
+            Results.Ok(WithAdminDocument(await Details(db.VendorVerifications.Where(x => x.VendorId == vendorId), db.Vendors)
+                .SingleOrDefaultAsync(ct)
                 ?? throw new KeyNotFoundException("Vendor verification has not been submitted."))))
             .Produces<VendorVerificationDetails>();
 
@@ -84,19 +93,30 @@ internal static class VendorVerificationEndpoints
                 db.VendorVerifications.Where(x => x.VendorId == vendorId && x.SubmissionId == submissionId), http, ct));
     }
 
-    internal static async Task Save(ErrandRunsDbContext db, CancellationToken ct)
+    internal static async Task Publish(INotificationPublisher notifications, Guid ownerId, string title, string body,
+        CancellationToken ct)
     {
-        try { await db.SaveChangesAsync(ct); }
+        // The publisher uses the same scoped context to save the verification and inbox entry together.
+        try { await notifications.Publish(ownerId, NotificationType.System, title, body, null, ct); }
         catch (DbUpdateConcurrencyException)
         { throw new DomainException("The vendor verification changed. Reload it before retrying."); }
     }
 
-    private static IQueryable<VendorVerificationDetails> Details(ErrandRunsDbContext db) =>
-        from entry in db.VendorVerifications.AsNoTracking()
-        join vendor in db.Vendors on entry.VendorId equals vendor.Id
-        select new VendorVerificationDetails(vendor.Id, vendor.OwnerId, vendor.Name, entry.SubmissionId,
-            entry.Status, entry.LegalBusinessName, entry.RegistrationNumber, entry.SubmittedAt, entry.ReviewedAt,
-            entry.ReviewReason, "");
+    internal static IQueryable<VendorVerificationDetails> Details(IQueryable<VendorVerification> entries,
+        IQueryable<Vendor> vendors, (int Skip, int Size)? page = null)
+    {
+        var query = from entry in entries.AsNoTracking()
+                    join vendor in vendors on entry.VendorId equals vendor.Id
+                    select new { Entry = entry, Vendor = vendor };
+
+        if (page is { } window)
+            query = query.OrderByDescending(x => x.Entry.SubmittedAt).ThenBy(x => x.Entry.VendorId)
+                .Skip(window.Skip).Take(window.Size);
+
+        return query.Select(x => new VendorVerificationDetails(x.Vendor.Id, x.Vendor.OwnerId, x.Vendor.Name,
+            x.Entry.SubmissionId, x.Entry.Status, x.Entry.LegalBusinessName, x.Entry.RegistrationNumber,
+            x.Entry.SubmittedAt, x.Entry.ReviewedAt, x.Entry.ReviewReason, ""));
+    }
 
     private static VendorVerificationDetails WithAdminDocument(VendorVerificationDetails entry) => entry with
     {

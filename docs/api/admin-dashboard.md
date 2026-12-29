@@ -23,25 +23,27 @@ Staff role assignment deliberately cannot grant the full `Admin` role. An initia
 | --- | --- | --- |
 | `GET /overview` | `admin.dashboard.read` | User, runner, vendor, errand, dispute, daily activity, and 30-day confirmed-payment-volume KPIs |
 | `GET /settings` | `admin.security.read` | Read-only runtime/environment and operational defaults; secrets are never returned |
-| `GET /users?search=&role=&page=1&pageSize=20` | `admin.users.read` | User directory with profile picture links, contact/verification/MFA metadata, and roles |
+| `GET /users?search=&role=&page=1&pageSize=20` | `admin.users.read` | User directory, newest accounts first, with join dates, profile picture links, contact/verification/MFA metadata, and roles |
 | `GET /users/{userId}/profile-picture` | `admin.users.read` | Read the user's profile photo, store logo, or default avatar |
 | `PUT /users/{userId}/profile-picture` | `admin.users.manage` | Upload the user's current profile picture, including your own using your account ID |
 | `DELETE /users/{userId}/profile-picture` | `admin.users.manage` | Remove the user's current profile picture |
 | `PUT /users/{userId}` | `admin.users.manage` | Update profile details or disable and re-enable account access using `isDisabled` |
 | `DELETE /users/{userId}` | `admin.users.manage` | Delete a platform account with a documented reason, subject to account deletion safeguards |
-| `GET /errands?status=&page=1&pageSize=20` | `admin.errands.read` | Paginated operations queue |
-| `GET /errands/{errandId}` | `admin.errands.read` | Errand, customer/runner, ordered stops/timestamps, items, and latest payment summary |
+| `GET /errands?status=&page=1&pageSize=20` | `admin.errands.read` | Paginated operations queue with `title` and `customerName` |
+| `GET /errands/{errandId}` | `admin.errands.read` | Errand, customer/runner, ordered stops, items, latest payment, and image URLs |
+| `GET /errands/{errandId}/images/{imageId}` | `admin.errands.read` | Read an image uploaded to the errand |
+| `GET /errands/{errandId}/images/products/{productId}` | `admin.errands.read` | Read a stored catalog photo for a product from the errand's marketplace order |
 | `PUT /errands/{errandId}` | `admin.errands.manage` | Update an eligible unpaid errand using the same JSON as errand creation and recalculate the estimate |
-| `DELETE /errands/{errandId}` | `admin.errands.manage` | Delete an eligible unpaid errand with a documented reason |
+| `DELETE /errands/{errandId}` | `admin.errands.manage` | Delete an eligible unpaid or cancelled errand with a documented reason |
 | `POST /errands/{errandId}/cancel` | `admin.errands.cancel` | Cancel an errand for a documented policy reason; releases a busy runner |
-| `GET /runners?status=&page=1&pageSize=20` | `admin.runners.read` | All runner profiles, including applicants and unavailable runners, with contact details, rating, and profile picture links |
+| `GET /runners?status=&page=1&pageSize=20` | `admin.runners.read` | Runners newest first, with join dates, verification status, profile picture links, and specialties |
 | `GET /runners/{runnerId}/profile-picture` | `admin.runners.read` | Read a runner's current profile picture |
 | `GET /runner-verifications?page=1&pageSize=20` | `admin.runners.review` | Existing runner KYC review queue |
 | `GET /runner-verifications/{runnerId}/documents/{kind}` | `admin.runners.review` | Retrieve an uploaded private document. `kind` is `identity` or `ownership` |
 | `POST /runner-verifications/{runnerId}/review` | `admin.runners.review` | Mark verification under review |
 | `POST /runner-verifications/{runnerId}/approve` | `admin.runners.review` | Approve submitted runner verification |
 | `POST /runner-verifications/{runnerId}/reject` | `admin.runners.review` | Reject with a reason |
-| `GET /vendors?approved=&active=&page=1&pageSize=20` | `admin.vendors.read` | All vendor profiles, including inactive and unapproved vendors, with logo and banner links |
+| `GET /vendors?approved=&active=&page=1&pageSize=20` | `admin.vendors.read` | Vendor profiles newest first, with join dates, verification status, logo, and banner links |
 | `GET /vendors/pending?page=1&pageSize=20` | `admin.vendors.review` | Directory of unapproved vendors, with logo and banner links |
 | `GET /vendor-verifications?status=Pending&page=1&pageSize=20` | `admin.vendors.review` | Verification queue with legal business name, registration number, and document URL |
 | `GET /vendor-verifications/{vendorId}` | `admin.vendors.review` | Current submission and review details |
@@ -53,7 +55,7 @@ Staff role assignment deliberately cannot grant the full `Admin` role. An initia
 | `DELETE /vendors/{vendorId}` | `admin.vendors.manage` | Delete a vendor profile and its catalog with a documented reason when the store has no order history |
 | `POST /vendors/{vendorId}/review` | `admin.vendors.review` | Approve or reject the vendor's pending verification submission |
 | `POST /errands/{errandId}/disputes` | `admin.disputes.manage` | Place an eligible nonterminal errand on hold and open a case |
-| `GET /disputes?status=Open&page=1&pageSize=20` | `admin.disputes.manage` | Paginated dispute queue/history |
+| `GET /disputes?status=Open&page=1&pageSize=20` | `admin.disputes.manage` | Paginated dispute queue and history with `errandTitle` |
 | `POST /disputes/{disputeId}/resolve` | `admin.disputes.manage` | Resolve by resuming the previous errand state or cancelling it |
 | `GET /staff?page=1&pageSize=20` | `admin.staff.manage` | List staff and scoped roles/MFA indicators |
 | `GET /staff/roles` | `admin.staff.manage` | List assignable roles and permission scopes |
@@ -80,11 +82,21 @@ Image uploads use `multipart/form-data` with `profilePicture` for user photos an
 
 The `users.manage`, `vendors.manage`, and `errands.manage` permissions are granted to the full `Admin` role. Admins can update their own profile and picture through these routes. Other staff profiles and the signed-in administrator are excluded from administrative account deletion. Account deletion applies the same active-errand, payout, and balance safeguards as self-service. Marketplace order history blocks account deletion. Vendor profile deletion leaves the owner's login account in place. To remove a store with order history from marketplace discovery, update it with `isActive: false`.
 
-Errand edits and deletions require an unpaid errand without payment attempts or marketplace orders. Dispute history also blocks deletion. Account, vendor, and errand `DELETE` requests require a JSON body such as `{"reason":"Requested by the account owner."}` and return `204` on success.
+Edits require an unpaid errand without payment attempts or marketplace orders. Deletion also accepts cancelled errands. If a cancelled errand has payment, marketplace order, dispute, or runner earnings history, the API archives it from the admin errands list and detail views and keeps the linked records. Account, vendor, and errand `DELETE` requests require a JSON body such as `{"reason":"Requested by the account owner."}` and return `204` on success.
 
 The full `Admin` role has access to the read-only notification feed. Use `category=Errand`, `Marketplace`, `Payment`, `RunnerVerification`, `Vendor`, or `Dispute` to filter the list. Each item returns `id`, `category`, `title`, `createdAt`, `resourceType`, `resourceId`, and `errandId`. The feed includes significant errand and marketplace milestones, payment outcomes, runner verification updates, vendor submissions and reviews, and the latest status of each dispute. Private message bodies, calls, sign-ins, delivery codes, and account inbox read states are excluded. Sign in again to obtain the new permission in the access token.
 
 ## Request examples
+
+### Directories and errand images
+
+The user, runner, and vendor directories sort by `joinedAt` descending before pagination. The vendor date reflects the owner account. `createdAt` on a vendor remains the storefront creation date. `joinedAtIsEstimated` identifies older dates recovered from the first recorded account activity. Accounts with no available date return `null` and sort last.
+
+Runner and vendor directory rows include `isApproved`, `verificationStatus`, and a nullable `verification` object. Runner verification includes identity type, vehicle details, submission and review dates, and `identityDocumentUrl` or `ownershipDocumentUrl` when those documents exist. Vendor verification includes `legalBusinessName`, `registrationNumber`, submission and review dates, and `documentUrl`. The `verification` object requires the corresponding `admin.runners.review` or `admin.vendors.review` permission.
+
+Errand detail returns `images` with `id`, `kind`, `url`, `caption`, and `createdAt`. `Attachment` identifies a photo uploaded directly to the errand. `Product` identifies a photo from a linked marketplace order. An errand with neither returns `images: []`. For an admin-dashboard browser request, replace `/api/v1/admin/` on a relative document or image URL with `/api/admin/`. External catalog URLs can be used as returned.
+
+The errand customer or assigned runner can upload a JPEG, PNG, or WebP up to 5 MB with `POST /api/v1/errands/{errandId}/images`. Send a multipart field named `image`. The API returns `201` with `id`, `errandId`, and `createdAt`.
 
 The runner verification list returns `identityDocumentUrl` and `ownershipDocumentUrl` when the respective files were uploaded. Request those URLs with a runner-review token to get the JPEG, PNG, or PDF bytes. Use `/api/admin` in place of `/api/v1/admin` when calling through the dashboard proxy. The runner and user directories include `specialties`, an array of runner categories. Non-runners and runners without selections have an empty array.
 
@@ -188,4 +200,5 @@ PUT /api/v1/admin/staff/{userId}/roles
 - `/settings` currently reports read-only configuration. Runtime secret rotation and editable commercial policies must remain in deployment configuration/secret management until persisted policy settings and their consumers are implemented.
 - Apply `AddAccountDisableStatus`, `AddAdminCommunicationHistory`, and `AddAdminErrandManualAssignment` for account access, communication history, and manual dispatch.
 - Apply `AddVendorVerification` for business registration submissions and recovery of matching legacy announcement content.
+- Apply `AddAccountJoinDatesAndErrandImages` for join dates and errand image uploads.
 - Run `dotnet test ErrandRuns.slnx --configuration Release` and sign in again with a provisioned admin/staff account to test authorization.

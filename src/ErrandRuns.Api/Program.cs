@@ -1189,8 +1189,14 @@ runnerApi.MapPut("/location", async (UpdateRunnerLocation request, RunnerService
     .ProducesProblem(StatusCodes.Status400BadRequest)
     .ProducesProblem(StatusCodes.Status409Conflict);
 
-runnerApi.MapPost("/verification/submit", async (RunnerService service, CancellationToken ct) =>
-        Results.Ok(await service.SubmitVerification(ct)))
+runnerApi.MapPost("/verification/submit", async (RunnerService service, ICurrentUser runner,
+    INotificationPublisher notifications, CancellationToken ct) =>
+    {
+        var dashboard = await service.SubmitVerification(ct);
+        await notifications.Publish(runner.UserId, NotificationType.System, "Verification submitted",
+            "We received your runner verification request.", null, ct);
+        return Results.Ok(dashboard);
+    })
     .WithSummary("Legacy runner verification submission")
     .WithDescription("Compatibility endpoint. New clients should complete /verifications/identity and /verifications/vehicle, then call /verifications/submit.")
     .Produces<RunnerDashboard>()
@@ -1450,6 +1456,8 @@ reviewsApi.MapGet("/users/{userId:guid}/reviews",async(Guid userId,int? offset,i
     .WithSummary("List paginated reviews received by a customer or runner").Produces<PagedReviews>();
 
 // Customer-owned errand endpoints.
+ErrandImageEndpoints.MapUpload(app);
+
 var errands = app
     .MapGroup("/api/v1/errands")
     .RequireAuthorization();

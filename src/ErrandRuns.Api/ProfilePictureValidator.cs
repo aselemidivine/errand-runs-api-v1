@@ -6,17 +6,17 @@ public static class ProfilePictureValidator
 {
     public const long MaximumFileBytes = 5 * 1024 * 1024;
 
-    public static async Task<ProfilePictureUpload> Read(IFormFile file, CancellationToken ct)
+    public static async Task<ProfilePictureUpload> Read(IFormFile file, CancellationToken ct, string label = "Profile picture")
     {
         if (file.Length is < 8 or > MaximumFileBytes)
-            throw new ArgumentException("Profile picture must be between 8 bytes and 5 MB.");
+            throw new ArgumentException($"{label} must be between 8 bytes and 5 MB.");
 
         await using var input = file.OpenReadStream();
         using var output = new MemoryStream((int)file.Length);
         await input.CopyToAsync(output, ct);
         var data = output.ToArray();
         var contentType = DetectContentType(data)
-            ?? throw new ArgumentException("Profile picture must be a valid JPEG, PNG, or WebP image.");
+            ?? throw new ArgumentException($"{label} must be a valid JPEG, PNG, or WebP image.");
         return new ProfilePictureUpload(data, contentType);
     }
 

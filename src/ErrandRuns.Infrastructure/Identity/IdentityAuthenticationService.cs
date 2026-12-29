@@ -78,7 +78,7 @@ public sealed class IdentityAuthenticationService(
 
         var roleResult = await EnsureRole(role);
         if (!roleResult.Succeeded) return Failure(roleResult);
-        user = new ApplicationUser(identity.DisplayName, identity.Email) { EmailConfirmed = true };
+        user = new ApplicationUser(identity.DisplayName, identity.Email, joinedAt: clock.UtcNow) { EmailConfirmed = true };
         var created = await users.CreateAsync(user);
         if (!created.Succeeded) return Failure(created);
         var roleAdded = await users.AddToRoleAsync(user, role);
@@ -395,7 +395,7 @@ public sealed class IdentityAuthenticationService(
         if (phone is not null && await users.Users.AnyAsync(value => value.PhoneNumber == phone, ct))
             return AuthenticationResult.Failure("Phone number is already in use.");
 
-        var user = new ApplicationUser(request.DisplayName, request.Email, phone);
+        var user = new ApplicationUser(request.DisplayName, request.Email, phone, clock.UtcNow);
         var createResult = await users.CreateAsync(user, request.Password);
         if (!createResult.Succeeded) return Failure(createResult);
 

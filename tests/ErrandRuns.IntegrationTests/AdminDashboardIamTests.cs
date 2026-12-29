@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using ErrandRuns.Api;
 using ErrandRuns.Application;
+using ErrandRuns.Domain.Common;
 using ErrandRuns.Domain.Communications;
 using ErrandRuns.Domain.Errands;
 using ErrandRuns.Domain.Runners;
@@ -47,8 +48,10 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         var ct = TestContext.Current.CancellationToken;
         using var admin = app.CreateClient();
         using var runner = app.CreateClient();
+        using var legacyRunner = app.CreateClient();
         var (adminId, email, _) = await Register(admin, "customers", ct);
         var (runnerId, _, runnerToken) = await Register(runner, "runners", ct);
+        var (legacyRunnerId, _, legacyToken) = await Register(legacyRunner, "runners", ct);
         byte[] png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
         byte[] pdf = "%PDF-1.4"u8.ToArray();
         using (var scope = app.Services.CreateScope())
@@ -64,8 +67,8 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
             var verification = new RunnerVerification(runnerId);
             verification.SetIdentity(GovernmentIdType.DriversLicense, identity);
             verification.SetVehicle(RunnerVehicleType.Car, "ABC123", "Test car", ownership);
-            verification.Submit(DateTimeOffset.UtcNow);
             var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            db.Runners.Single(x => x.UserId == runnerId).SetSpecialties([RunnerSpecialty.DoorToDoorDelivery]);
             db.RunnerVerifications.Add(verification);
             await db.SaveChangesAsync(ct);
         }
@@ -74,9 +77,36 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync(ct));
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
         runner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", runnerToken);
+        legacyRunner.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", legacyToken);
+
+        using var submitted = await runner.PostAsync("/api/v1/runners/me/verifications/submit", null, ct);
+        submitted.EnsureSuccessStatusCode();
+        using var legacySubmitted = await legacyRunner.PostAsync("/api/v1/runners/me/verification/submit", null, ct);
+        legacySubmitted.EnsureSuccessStatusCode();
+        foreach (var client in new[] { runner, legacyRunner })
+        {
+            using var inbox = await ReadList(client, "/api/v1/notifications?unreadOnly=true&page=1&pageSize=20", ct);
+            Assert.Single(inbox.RootElement.GetProperty("items").EnumerateArray(),
+                x => x.GetProperty("title").GetString() == "Verification submitted");
+        }
+        using var feed = await ReadList(admin, "/api/v1/admin/notifications?category=RunnerVerification", ct);
+        Assert.Equal(new[] { runnerId, legacyRunnerId }.Order(), feed.RootElement.GetProperty("items").EnumerateArray()
+            .Where(x => x.GetProperty("title").GetString() == "Verification submitted")
+            .Select(x => x.GetProperty("resourceId").GetGuid()).Order());
+
         using var queue = await ReadList(admin, "/api/v1/admin/runner-verifications?page=1&pageSize=20", ct);
         var item = Assert.Single(queue.RootElement.GetProperty("items").EnumerateArray());
         var identityUrl = item.GetProperty("identityDocumentUrl").GetString();
+        using var directory = await ReadList(admin, "/api/v1/admin/runners?pageSize=1", ct);
+        Assert.Equal(legacyRunnerId, Assert.Single(directory.RootElement.GetProperty("items").EnumerateArray()).GetProperty("userId").GetGuid());
+        using var earlier = await ReadList(admin, "/api/v1/admin/runners?page=2&pageSize=1", ct);
+        var runnerRow = Assert.Single(earlier.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(runnerId, runnerRow.GetProperty("userId").GetGuid());
+        Assert.Equal("Submitted", runnerRow.GetProperty("verificationStatus").GetString());
+        Assert.False(runnerRow.GetProperty("isApproved").GetBoolean());
+        Assert.False(runnerRow.GetProperty("joinedAtIsEstimated").GetBoolean());
+        Assert.Equal(identityUrl, runnerRow.GetProperty("verification").GetProperty("identityDocumentUrl").GetString());
+        Assert.Equal("ABC123", runnerRow.GetProperty("verification").GetProperty("vehiclePlateNumber").GetString());
         using var denied = await runner.GetAsync(identityUrl, ct);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         using var image = await admin.GetAsync(identityUrl, ct);
@@ -251,6 +281,41 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
     }
 
     [Fact]
+    public void Vendor_verification_filters_and_pagination_translate_on_sql_server()
+    {
+        using var db = new ErrandRunsDbContext(new DbContextOptionsBuilder<ErrandRunsDbContext>()
+            .UseSqlServer("Server=localhost;Database=ModelOnly;Trusted_Connection=True;TrustServerCertificate=True").Options);
+        var id = Guid.NewGuid();
+
+        var owner = VendorVerificationEndpoints.Details(db.VendorVerifications, db.Vendors.Where(x => x.OwnerId == id))
+            .Take(2).ToQueryString();
+        var detail = VendorVerificationEndpoints.Details(db.VendorVerifications.Where(x => x.VendorId == id), db.Vendors)
+            .Take(2).ToQueryString();
+        var queue = VendorVerificationEndpoints.Details(
+            db.VendorVerifications.Where(x => x.Status == VendorVerificationStatus.Pending), db.Vendors, (20, 20))
+            .ToQueryString();
+
+        Assert.Contains("WHERE", owner);
+        Assert.Contains("[OwnerId] =", owner);
+        Assert.Contains("[VendorId] =", detail);
+        Assert.Contains("[Status] =", queue);
+        Assert.Contains("ORDER BY", queue);
+        Assert.Contains("OFFSET", queue);
+        Assert.DoesNotContain("[Document]", queue);
+    }
+
+    [Fact]
+    public void Admin_vendor_notification_feed_translates_on_sql_server()
+    {
+        using var db = new ErrandRunsDbContext(new DbContextOptionsBuilder<ErrandRunsDbContext>()
+            .UseSqlServer("Server=localhost;Database=ModelOnly;Trusted_Connection=True;TrustServerCertificate=True").Options);
+        var sql = AdminNotificationEndpoints.Feed(db).Where(x => x.Category == AdminNotificationCategory.Vendor)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).Take(20).ToQueryString();
+        Assert.Contains("Vendor verification submitted", sql);
+        Assert.DoesNotContain("[Body]", sql);
+    }
+
+    [Fact]
     public async Task Vendor_can_submit_and_resubmit_private_documents_for_admin_review()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -279,6 +344,11 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         profile.EnsureSuccessStatusCode();
         using var store = JsonDocument.Parse(await profile.Content.ReadAsStringAsync(ct));
         var vendorId = store.RootElement.GetProperty("id").GetGuid();
+        using var secondProfile = await otherVendor.PostAsJsonAsync("/api/v1/vendors/me/profile",
+            new { name = "Newer Grocer", type = "Grocery", address = "Market Road", latitude = 6.5m, longitude = 3.4m }, ct);
+        secondProfile.EnsureSuccessStatusCode();
+        using var secondStore = JsonDocument.Parse(await secondProfile.Content.ReadAsStringAsync(ct));
+        var newerVendorId = secondStore.RootElement.GetProperty("id").GetGuid();
         var reviewPath = $"/api/v1/admin/vendors/{vendorId:D}/review";
         using var premature = await admin.PostAsJsonAsync(reviewPath,
             new { decision = "approve", reason = "Checked documents", submissionId = Guid.NewGuid() }, ct);
@@ -300,6 +370,29 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         Assert.Equal(HttpStatusCode.Created, submitted.StatusCode);
         using var submission = JsonDocument.Parse(await submitted.Content.ReadAsStringAsync(ct));
         var firstId = submission.RootElement.GetProperty("submissionId").GetGuid();
+        using var vendors = await ReadList(admin, "/api/v1/admin/vendors", ct);
+        var vendorRows = vendors.RootElement.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal(new[] { newerVendorId, vendorId }, vendorRows.Select(x => x.GetProperty("id").GetGuid()));
+        var vendorRow = vendorRows[1];
+        Assert.Equal("Pending", vendorRow.GetProperty("verificationStatus").GetString());
+        Assert.False(vendorRow.GetProperty("isApproved").GetBoolean());
+        Assert.False(vendorRow.GetProperty("joinedAtIsEstimated").GetBoolean());
+        var verification = vendorRow.GetProperty("verification");
+        Assert.Equal("Test Grocer Ltd", verification.GetProperty("legalBusinessName").GetString());
+        Assert.Equal("RC123456", verification.GetProperty("registrationNumber").GetString());
+        Assert.Equal($"/api/v1/admin/vendor-verifications/{vendorId:D}/document/{firstId:D}",
+            verification.GetProperty("documentUrl").GetString());
+        using var vendorInbox = await ReadList(vendor, "/api/v1/notifications?unreadOnly=true&page=1&pageSize=20", ct);
+        var vendorNotice = Assert.Single(vendorInbox.RootElement.GetProperty("items").EnumerateArray(),
+            x => x.GetProperty("title").GetString() == "Vendor verification submitted");
+        var noticeId = vendorNotice.GetProperty("id").GetGuid();
+        using var feed = await ReadList(admin, "/api/v1/admin/notifications?category=Vendor", ct);
+        var adminNotice = Assert.Single(feed.RootElement.GetProperty("items").EnumerateArray(),
+            x => x.GetProperty("id").GetGuid() == noticeId);
+        Assert.Equal(vendorId, adminNotice.GetProperty("resourceId").GetGuid());
+        Assert.False(adminNotice.TryGetProperty("body", out _));
+        using var noticeDetails = await ReadList(admin, $"/api/v1/admin/notifications/{noticeId:D}", ct);
+        Assert.Equal("Vendor verification submitted", noticeDetails.RootElement.GetProperty("title").GetString());
         using var forbidden = await otherVendor.GetAsync($"/api/v1/admin/vendor-verifications/{vendorId:D}/document/{firstId:D}", ct);
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
         using var crossAccount = await otherVendor.GetAsync($"{vendorPath}/document/{firstId:D}", ct);
@@ -332,6 +425,47 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         using var approval = JsonDocument.Parse(await approved.Content.ReadAsStringAsync(ct));
         Assert.True(approval.RootElement.GetProperty("isApproved").GetBoolean());
         Assert.True(approval.RootElement.GetProperty("isActive").GetBoolean());
+        using var reviewedInbox = await ReadList(vendor, "/api/v1/notifications?unreadOnly=true&page=1&pageSize=20", ct);
+        var titles = reviewedInbox.RootElement.GetProperty("items").EnumerateArray().Select(x => x.GetProperty("title").GetString()).ToArray();
+        Assert.Equal(2, titles.Count(x => x == "Vendor verification submitted"));
+        Assert.Contains("Vendor verification needs attention", titles);
+        Assert.Contains("Vendor verification approved", titles);
+
+        var errandId = Guid.NewGuid();
+        var productId = Guid.NewGuid();
+        byte[] productPhoto = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            db.Errands.Add(new Errand(errandId, adminId, "Grocery order", ErrandCategory.Grocery));
+            var order = new VendorOrder(Guid.NewGuid(), vendorId, adminId, errandId,
+                "Market Road", 6.5m, 3.4m, 1000m, 0m, null, now);
+            order.AddItem(new VendorOrderItem(Guid.NewGuid(), productId, "Rice", 1, 1000m));
+            db.VendorOrders.Add(order);
+            var product = new VendorProduct(productId, vendorId, "Rice", null, 1000m, null, 10, now);
+            product.SetImage(productPhoto, "image/png", now);
+            db.VendorProducts.Add(product);
+            await db.SaveChangesAsync(ct);
+        }
+        using var errand = await ReadList(admin, $"/api/v1/admin/errands/{errandId:D}", ct);
+        var productImage = Assert.Single(errand.RootElement.GetProperty("images").EnumerateArray());
+        Assert.Equal("Product", productImage.GetProperty("kind").GetString());
+        Assert.Equal("Rice", productImage.GetProperty("caption").GetString());
+        using var productDownload = await admin.GetAsync(productImage.GetProperty("url").GetString(), ct);
+        productDownload.EnsureSuccessStatusCode();
+        Assert.Equal(productPhoto, await productDownload.Content.ReadAsByteArrayAsync(ct));
+        using var cancelled = await admin.PostAsJsonAsync($"/api/v1/admin/errands/{errandId:D}/cancel",
+            new { reason = "Customer requested cancellation." }, ct);
+        cancelled.EnsureSuccessStatusCode();
+        using var removed = await DeleteWithReason(admin, $"/api/v1/admin/errands/{errandId:D}", ct);
+        Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        using var hidden = await admin.GetAsync($"/api/v1/admin/errands/{errandId:D}", ct);
+        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        using var retainedScope = app.Services.CreateScope();
+        var retainedDb = retainedScope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+        Assert.NotNull(retainedDb.Errands.Single(x => x.Id == errandId).AdminArchivedAt);
+        Assert.Single(retainedDb.VendorOrders.Where(x => x.ErrandId == errandId));
     }
 
     private sealed class CaptureMail : HttpMessageHandler
@@ -494,6 +628,8 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         using var banner = await client.GetAsync(vendor.GetProperty("bannerUrl").GetString(), ct);
         banner.EnsureSuccessStatusCode();
         using var allUsers = await ReadList(client, $"{root}/users?pageSize=100", ct);
+        Assert.Equal(new[] { customerId, runnerId, adminId }, allUsers.RootElement.GetProperty("items").EnumerateArray()
+            .Select(x => x.GetProperty("id").GetGuid()));
         var vendorUser = Assert.Single(allUsers.RootElement.GetProperty("items").EnumerateArray(),
             item => item.GetProperty("id").GetGuid() == customerId);
         Assert.Equal(JsonValueKind.Null, vendorUser.GetProperty("profilePictureUpdatedAt").ValueKind);
@@ -525,10 +661,63 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         using var savedErrand = await ReadList(customer, $"/api/v1/errands/{errandId:D}", ct);
         Assert.Equal("1 Market Road", Assert.Single(savedErrand.RootElement.GetProperty("stops").EnumerateArray())
             .GetProperty("address").GetString());
+        const string attachmentField = "image";
+        using var attachment = new MultipartFormDataContent();
+        attachment.Add(new ByteArrayContent(png), attachmentField, "errand.png");
+        using var attachmentUpload = await customer.PostAsync($"/api/v1/errands/{errandId:D}/images", attachment, ct);
+        Assert.Equal(HttpStatusCode.Created, attachmentUpload.StatusCode);
+        using var adminErrand = await ReadList(client, $"{root}/errands/{errandId:D}", ct);
+        var imageRow = Assert.Single(adminErrand.RootElement.GetProperty("images").EnumerateArray());
+        Assert.Equal("Attachment", imageRow.GetProperty("kind").GetString());
+        var imageUrl = imageRow.GetProperty("url").GetString();
+        using var download = await client.GetAsync(imageUrl, ct);
+        download.EnsureSuccessStatusCode();
+        Assert.Equal(png, await download.Content.ReadAsByteArrayAsync(ct));
+        using var forbidden = await customer.GetAsync(imageUrl, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using var wrongErrand = await client.GetAsync($"{root}/errands/{Guid.NewGuid():D}/images/{imageRow.GetProperty("id").GetGuid():D}", ct);
+        Assert.Equal(HttpStatusCode.NotFound, wrongErrand.StatusCode);
+        using var cancelled = await client.PostAsJsonAsync($"{root}/errands/{errandId:D}/cancel",
+            new { reason = "Customer requested cancellation." }, ct);
+        cancelled.EnsureSuccessStatusCode();
+        using var editCancelled = await client.PutAsJsonAsync($"{root}/errands/{errandId:D}", new
+        {
+            title = "Cancelled errand", category = "Custom",
+            stops = new[] { new { sequence = 1, type = "Task", address = "Market Road", latitude = 6.5m, longitude = 3.4m } }
+        }, ct);
+        Assert.Equal(HttpStatusCode.Conflict, editCancelled.StatusCode);
         using var deleteErrand = await DeleteWithReason(client, $"{root}/errands/{errandId:D}", ct);
         Assert.Equal(HttpStatusCode.NoContent, deleteErrand.StatusCode);
         using var missingErrand = await client.GetAsync($"{root}/errands/{errandId:D}", ct);
         Assert.Equal(HttpStatusCode.NotFound, missingErrand.StatusCode);
+
+        var retainedId = Guid.NewGuid();
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            var retained = new Errand(retainedId, adminId, "Cancelled with a payment attempt", ErrandCategory.Custom);
+            retained.CancelByAdministrator();
+            db.Errands.Add(retained);
+            db.Payments.Add(new ErrandRuns.Domain.Payments.Payment(Guid.NewGuid(), retainedId, adminId,
+                new Money(1000), Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow));
+            await db.SaveChangesAsync(ct);
+        }
+        using var protectedDelete = await DeleteWithReason(client, $"{root}/errands/{retainedId:D}", ct);
+        Assert.Equal(HttpStatusCode.NoContent, protectedDelete.StatusCode);
+        using var repeatDelete = await DeleteWithReason(client, $"{root}/errands/{retainedId:D}", ct);
+        Assert.Equal(HttpStatusCode.NoContent, repeatDelete.StatusCode);
+        using var archivedDetails = await client.GetAsync($"{root}/errands/{retainedId:D}", ct);
+        Assert.Equal(HttpStatusCode.NotFound, archivedDetails.StatusCode);
+        using var cancelledList = await ReadList(client, $"{root}/errands?status=Cancelled", ct);
+        Assert.DoesNotContain(cancelledList.RootElement.GetProperty("items").EnumerateArray(),
+            x => x.GetProperty("id").GetGuid() == retainedId);
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ErrandRunsDbContext>();
+            Assert.NotNull(db.Errands.Single(x => x.Id == retainedId).AdminArchivedAt);
+            Assert.Single(db.Payments.Where(x => x.ErrandId == retainedId));
+            Assert.Single(db.AdminAuditEvents.Where(x => x.Action == "errand.archive" && x.ResourceId == retainedId.ToString("D")));
+        }
 
         using var deleteVendor = await DeleteWithReason(client, $"{root}/vendors/{vendorId:D}", ct);
         Assert.Equal(HttpStatusCode.NoContent, deleteVendor.StatusCode);
@@ -605,6 +794,14 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
 
         using var feed = await ReadList(admin, path, ct);
+        using var disputes = await ReadList(admin, "/api/v1/admin/disputes?page=1&pageSize=20&status=Open", ct);
+        var dispute = Assert.Single(disputes.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(errandId, dispute.GetProperty("errandId").GetGuid());
+        Assert.Equal("A marketplace errand", dispute.GetProperty("errandTitle").GetString());
+        using var errands = await ReadList(admin, "/api/v1/admin/errands?page=1&pageSize=20", ct);
+        var errand = Assert.Single(errands.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("A marketplace errand", errand.GetProperty("title").GetString());
+        Assert.Equal("Admin directory test", errand.GetProperty("customerName").GetString());
         Assert.Equal(4, feed.RootElement.GetProperty("totalCount").GetInt32());
         Assert.DoesNotContain("Secret delivery code", feed.RootElement.GetRawText());
         Assert.DoesNotContain("Private payment details", feed.RootElement.GetRawText());

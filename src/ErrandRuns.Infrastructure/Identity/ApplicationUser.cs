@@ -8,19 +8,22 @@ namespace ErrandRuns.Infrastructure.Identity;
 /// </summary>
 public sealed class ApplicationUser : IdentityUser<Guid>
 {
-    public ApplicationUser(string displayName, string email, string? phoneNumber = null)
+    public ApplicationUser(string displayName, string email, string? phoneNumber = null, DateTimeOffset? joinedAt = null)
     {
         Id = Guid.NewGuid();
         DisplayName = displayName.Trim();
         UserName = email.Trim();
         Email = email.Trim();
         PhoneNumber = string.IsNullOrWhiteSpace(phoneNumber) ? null : phoneNumber.Trim();
+        JoinedAt = joinedAt ?? DateTimeOffset.UtcNow;
     }
 
     // EF Core needs a parameterless constructor when materialising an account.
     private ApplicationUser() { DisplayName = string.Empty; }
 
     public string DisplayName { get; private set; }
+    public DateTimeOffset? JoinedAt { get; private set; }
+    public bool JoinedAtIsEstimated { get; private set; }
     public string? Bio { get; private set; }
     public byte[]? ProfilePictureData { get; private set; }
     public string? ProfilePictureContentType { get; private set; }

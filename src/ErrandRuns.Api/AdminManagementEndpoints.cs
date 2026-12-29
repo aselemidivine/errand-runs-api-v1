@@ -5,6 +5,7 @@ using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Vendors;
 using ErrandRuns.Infrastructure;
 using ErrandRuns.Infrastructure.Identity;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
@@ -82,10 +83,10 @@ internal static class AdminManagementEndpoints
         });
 
         api.MapGet("/vendors", (bool? approved, bool? active, int? page, int? pageSize,
-            ErrandRunsDbContext db, CancellationToken ct) => ListVendors(approved, active, page, pageSize, db, ct))
+            ClaimsPrincipal actor, ErrandRunsDbContext db, CancellationToken ct) => ListVendors(approved, active, page, pageSize, actor, db, ct))
             .RequireAuthorization(AdminPermissions.VendorsRead);
-        api.MapGet("/vendors/pending", (int? page, int? pageSize, ErrandRunsDbContext db, CancellationToken ct) =>
-            ListVendors(false, null, page, pageSize, db, ct)).RequireAuthorization(AdminPermissions.VendorReview);
+        api.MapGet("/vendors/pending", (int? page, int? pageSize, ClaimsPrincipal actor, ErrandRunsDbContext db, CancellationToken ct) =>
+            ListVendors(false, null, page, pageSize, actor, db, ct)).RequireAuthorization(AdminPermissions.VendorReview);
 
         var vendors = api.MapGroup("/vendors/{vendorId:guid}");
         vendors.MapPut("", async (Guid vendorId, UpdateVendor request, HttpContext http, ICurrentUser current,
@@ -132,7 +133,10 @@ internal static class AdminManagementEndpoints
         errands.MapPut("", async (Guid errandId, CreateErrand request, HttpContext http, ICurrentUser current,
             ErrandRunsDbContext db, IErrandRepository repository, IPricingService pricing, IClock clock, CancellationToken ct) =>
         {
-            var errand = await FindEditableErrand(errandId, db, ct);
+            var errand = await FindManagedErrand(errandId, db, ct);
+            errand.EnsureCanDeleteUnpaid();
+            if (await HasPaymentOrOrderHistory(db, errandId, ct))
+                throw new DomainException("Errands with payment or marketplace order history must be retained.");
             if (!Enum.IsDefined(request.Category)) throw new ArgumentException("Invalid errand category.");
             ErrandService.ReplaceUnpaid(errand, request, pricing, clock.UtcNow);
             Audit(db, current, http, "errand.update", "errand", errandId, "Updated unpaid errand details and estimate.");
@@ -141,12 +145,22 @@ internal static class AdminManagementEndpoints
                 errand.RunnerId, errand.CreatedAt, errand.ScheduledFor, errand.Currency, errand.TotalEstimate, errand.Stops.Count));
         });
         errands.MapDelete("", async (Guid errandId, [FromBody] AdminActionReason request, HttpContext http,
-            ICurrentUser current, ErrandRunsDbContext db, IErrandRepository repository, CancellationToken ct) =>
+            ICurrentUser current, ErrandRunsDbContext db, IErrandRepository repository, IClock clock, CancellationToken ct) =>
         {
             var reason = Reason(request.Reason);
-            var errand = await FindEditableErrand(errandId, db, ct);
-            if (await db.ErrandDisputes.AnyAsync(x => x.ErrandId == errandId, ct))
-                throw new DomainException("An errand with dispute history cannot be deleted.");
+            var errand = await FindManagedErrand(errandId, db, ct);
+            if (errand.AdminArchivedAt is not null) return Results.NoContent();
+            if (errand.Status != ErrandStatus.Cancelled) errand.EnsureCanDeleteUnpaid();
+
+            if (await HasPaymentOrOrderHistory(db, errandId, ct) ||
+                await db.ErrandDisputes.AnyAsync(x => x.ErrandId == errandId, ct) ||
+                await db.RunnerLedger.AnyAsync(x => x.ErrandId == errandId, ct))
+            {
+                errand.ArchiveForAdmin(clock.UtcNow);
+                Audit(db, current, http, "errand.archive", "errand", errandId, reason);
+                await repository.Save(ct);
+                return Results.NoContent();
+            }
             repository.Remove(errand);
             Audit(db, current, http, "errand.delete", "errand", errandId, reason);
             await repository.Save(ct);
@@ -204,21 +218,49 @@ internal static class AdminManagementEndpoints
     }
 
     private static async Task<IResult> ListVendors(bool? approved, bool? active, int? page, int? pageSize,
-        ErrandRunsDbContext db, CancellationToken ct)
+        ClaimsPrincipal actor, ErrandRunsDbContext db, CancellationToken ct)
     {
         var (number, size, skip) = Pagination(page, pageSize);
         var query = db.Vendors.AsNoTracking();
         if (approved is not null) query = query.Where(x => x.IsApproved == approved.Value);
         if (active is not null) query = query.Where(x => x.IsActive == active.Value);
         var total = await query.CountAsync(ct);
-        var vendors = await query.OrderBy(x => x.CreatedAt).ThenBy(x => x.Id).Skip(skip).Take(size)
-            .Select(x => DescribeVendor(x.Id, x.OwnerId, x.Name, x.Type, x.Address, x.IsActive, x.IsApproved,
-                x.CreatedAt, x.Latitude, x.Longitude, x.LogoData != null, x.BannerData != null)).ToListAsync(ct);
-        return Results.Ok(new AdminPage<AdminVendor>(vendors, number, size, total));
+        var vendors = await (from vendor in query
+                             join owner in db.Users.AsNoTracking() on vendor.OwnerId equals owner.Id
+                             orderby (owner.JoinedAt ?? vendor.CreatedAt) descending, vendor.Id
+                             select new
+                             {
+                                 vendor.Id, vendor.OwnerId, vendor.Name, vendor.Type, vendor.Address, vendor.IsActive,
+                                 vendor.IsApproved, vendor.CreatedAt, vendor.Latitude, vendor.Longitude,
+                                 HasLogo = vendor.LogoData != null, HasBanner = vendor.BannerData != null,
+                                 owner.JoinedAt, owner.JoinedAtIsEstimated
+                             }).Skip(skip).Take(size).ToListAsync(ct);
+        var ids = vendors.Select(x => x.Id).ToArray();
+        var verification = await db.VendorVerifications.AsNoTracking().Where(x => ids.Contains(x.VendorId))
+            .Select(x => new { x.VendorId, x.SubmissionId, x.Status, x.LegalBusinessName, x.RegistrationNumber,
+                x.SubmittedAt, x.ReviewedAt, x.ReviewReason }).ToDictionaryAsync(x => x.VendorId, ct);
+        var canReview = actor.HasClaim("permission", AdminPermissions.VendorReview);
+        var items = vendors.Select(x =>
+        {
+            var submitted = verification.GetValueOrDefault(x.Id);
+            return DescribeVendor(x.Id, x.OwnerId, x.Name, x.Type, x.Address, x.IsActive, x.IsApproved,
+                x.CreatedAt, x.Latitude, x.Longitude, x.HasLogo, x.HasBanner) with
+            {
+                JoinedAt = x.JoinedAt ?? x.CreatedAt,
+                JoinedAtIsEstimated = x.JoinedAt is null || x.JoinedAtIsEstimated,
+                VerificationStatus = submitted?.Status ?? (x.IsApproved ? VendorVerificationStatus.Approved : null),
+                Verification = canReview && submitted is not null
+                    ? new(submitted.SubmissionId, submitted.LegalBusinessName, submitted.RegistrationNumber,
+                        submitted.SubmittedAt, submitted.ReviewedAt, submitted.ReviewReason,
+                        $"{Prefix}/vendor-verifications/{x.Id:D}/document/{submitted.SubmissionId:D}")
+                    : null
+            };
+        }).ToArray();
+        return Results.Ok(new AdminPage<AdminVendor>(items, number, size, total));
     }
 
     private static async Task<IResult> ListRunners(RunnerStatus? status, int? page, int? pageSize,
-        ErrandRunsDbContext db, CancellationToken ct)
+        ClaimsPrincipal actor, ErrandRunsDbContext db, CancellationToken ct)
     {
         var (number, size, skip) = Pagination(page, pageSize);
         var query = from runner in db.Runners.AsNoTracking()
@@ -226,15 +268,40 @@ internal static class AdminManagementEndpoints
                     select new { Runner = runner, User = user };
         if (status is not null) query = query.Where(x => x.Runner.Status == status.Value);
         var total = await query.CountAsync(ct);
-        var runners = await query.OrderBy(x => x.User.DisplayName).ThenBy(x => x.Runner.UserId).Skip(skip).Take(size)
+        var runners = await query.OrderByDescending(x => x.User.JoinedAt).ThenBy(x => x.Runner.UserId).Skip(skip).Take(size)
             .Select(x => new { x.Runner.UserId, x.User.DisplayName, x.User.Email, x.User.PhoneNumber,
-                x.Runner.Status, x.Runner.Rating, x.Runner.CompletedErrands, HasPicture = x.User.ProfilePictureData != null })
+                x.Runner.Status, x.Runner.Rating, x.Runner.CompletedErrands, HasPicture = x.User.ProfilePictureData != null,
+                x.User.JoinedAt, x.User.JoinedAtIsEstimated })
             .ToListAsync(ct);
-        var specialties = await LoadSpecialties(db, runners.Select(x => x.UserId).ToArray(), ct);
-        return Results.Ok(new AdminPage<AdminRunner>(runners.Select(x => new AdminRunner(x.UserId, x.DisplayName,
-            x.Email, x.PhoneNumber, x.Status, x.Rating, x.CompletedErrands,
-            x.HasPicture ? $"{Prefix}/runners/{x.UserId:D}/profile-picture" : null,
-            specialties[x.UserId].ToArray())).ToArray(), number, size, total));
+        var ids = runners.Select(x => x.UserId).ToArray();
+        var specialties = await LoadSpecialties(db, ids, ct);
+        var verification = await db.RunnerVerifications.AsNoTracking().Where(x => ids.Contains(x.RunnerId))
+            .Select(x => new { x.RunnerId, x.Status, x.GovernmentIdType, HasIdentity = x.IdentityDocumentKey != "",
+                x.VehicleType, x.VehiclePlateNumber, x.VehicleMakeModel,
+                HasOwnership = x.OwnershipDocumentKey != null && x.OwnershipDocumentKey != "",
+                x.SubmittedAt, x.ReviewedAt, x.RejectionReason }).ToDictionaryAsync(x => x.RunnerId, ct);
+        var canReview = actor.HasClaim("permission", AdminPermissions.RunnerReview);
+        var items = runners.Select(x =>
+        {
+            var submitted = verification.GetValueOrDefault(x.UserId);
+            var verificationStatus = submitted?.Status ?? (x.Status switch
+            {
+                RunnerStatus.PendingVerification => VerificationStatus.Submitted,
+                RunnerStatus.Rejected => VerificationStatus.Rejected,
+                RunnerStatus.Verified or RunnerStatus.Available or RunnerStatus.Unavailable or RunnerStatus.Busy => VerificationStatus.Approved,
+                _ => VerificationStatus.Draft
+            });
+            return new AdminRunner(x.UserId, x.DisplayName, x.Email, x.PhoneNumber, x.Status, x.Rating, x.CompletedErrands,
+                x.HasPicture ? $"{Prefix}/runners/{x.UserId:D}/profile-picture" : null,
+                specialties[x.UserId].ToArray(), x.JoinedAt, x.JoinedAtIsEstimated, verificationStatus == VerificationStatus.Approved,
+                verificationStatus, canReview && submitted is not null
+                    ? new(submitted.GovernmentIdType, submitted.VehicleType, submitted.VehiclePlateNumber,
+                        submitted.VehicleMakeModel, submitted.SubmittedAt, submitted.ReviewedAt, submitted.RejectionReason,
+                        submitted.HasIdentity ? $"{Prefix}/runner-verifications/{x.UserId:D}/documents/identity" : null,
+                        submitted.HasOwnership ? $"{Prefix}/runner-verifications/{x.UserId:D}/documents/ownership" : null)
+                    : null);
+        }).ToArray();
+        return Results.Ok(new AdminPage<AdminRunner>(items, number, size, total));
     }
 
     internal static async Task<ILookup<Guid, RunnerSpecialty>> LoadSpecialties(ErrandRunsDbContext db, Guid[] userIds, CancellationToken ct)
@@ -262,16 +329,13 @@ internal static class AdminManagementEndpoints
     private static async Task<Vendor> FindVendor(Guid vendorId, ErrandRunsDbContext db, CancellationToken ct) =>
         await db.Vendors.SingleOrDefaultAsync(x => x.Id == vendorId, ct) ?? throw new KeyNotFoundException("Vendor was not found.");
 
-    private static async Task<Errand> FindEditableErrand(Guid errandId, ErrandRunsDbContext db, CancellationToken ct)
-    {
-        var errand = await db.Errands.Include(x => x.Stops).Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == errandId, ct)
+    private static async Task<Errand> FindManagedErrand(Guid errandId, ErrandRunsDbContext db, CancellationToken ct) =>
+        await db.Errands.Include(x => x.Stops).Include(x => x.Items).SingleOrDefaultAsync(x => x.Id == errandId, ct)
             ?? throw new KeyNotFoundException("Errand was not found.");
-        errand.EnsureCanDeleteUnpaid();
-        if (await db.Payments.AnyAsync(x => x.ErrandId == errandId, ct) ||
-            await db.VendorOrders.AnyAsync(x => x.ErrandId == errandId, ct))
-            throw new DomainException("Errands with payment or marketplace order records require the cancellation workflow.");
-        return errand;
-    }
+
+    private static async Task<bool> HasPaymentOrOrderHistory(ErrandRunsDbContext db, Guid errandId, CancellationToken ct) =>
+        await db.Payments.AnyAsync(x => x.ErrandId == errandId, ct) ||
+        await db.VendorOrders.AnyAsync(x => x.ErrandId == errandId, ct);
 
     internal static string ProfilePictureUrl(Guid userId) => $"{Prefix}/users/{userId:D}/profile-picture";
 
@@ -318,6 +382,13 @@ public sealed record AdminActionReason(string Reason);
 public sealed record AdminUserUpdate(string? DisplayName = null, string? PhoneNumber = null,
     string? Bio = null, bool? IsDisabled = null, string? Reason = null);
 public sealed record AdminRunner(Guid UserId, string DisplayName, string? Email, string? PhoneNumber,
-    RunnerStatus Status, decimal Rating, int CompletedErrands, string? ProfilePictureUrl, IReadOnlyList<RunnerSpecialty> Specialties);
+    RunnerStatus Status, decimal Rating, int CompletedErrands, string? ProfilePictureUrl, IReadOnlyList<RunnerSpecialty> Specialties,
+    DateTimeOffset? JoinedAt, bool JoinedAtIsEstimated, bool IsApproved, VerificationStatus VerificationStatus,
+    AdminRunnerVerification? Verification);
+public sealed record AdminRunnerVerification(GovernmentIdType? GovernmentIdType, RunnerVehicleType? VehicleType,
+    string? VehiclePlateNumber, string? VehicleMakeModel, DateTimeOffset? SubmittedAt, DateTimeOffset? ReviewedAt,
+    string? RejectionReason, string? IdentityDocumentUrl, string? OwnershipDocumentUrl);
+public sealed record AdminVendorVerification(Guid SubmissionId, string LegalBusinessName, string RegistrationNumber,
+    DateTimeOffset SubmittedAt, DateTimeOffset? ReviewedAt, string? ReviewReason, string DocumentUrl);
 public sealed record AdminProfilePictureForm(IFormFile ProfilePicture);
 public sealed record AdminVendorImageForm(IFormFile Image);

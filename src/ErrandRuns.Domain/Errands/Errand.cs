@@ -200,6 +200,7 @@ public sealed class Errand
     public ErrandStatus Status { get; private set; }
     public DateTimeOffset? ScheduledFor { get; private set; }
     public DateTimeOffset CreatedAt { get; private set; }
+    public DateTimeOffset? AdminArchivedAt { get; private set; }
     public string? PreferredProvider { get; private set; }
     public string? SpecialInstructions { get; private set; }
     public decimal PackageWeightKg{get;private set;}
@@ -433,6 +434,13 @@ public sealed class Errand
         }
     }
 
+    public void ArchiveForAdmin(DateTimeOffset now)
+    {
+        if (Status != ErrandStatus.Cancelled)
+            throw new DomainException("Only a cancelled errand can be archived.");
+        AdminArchivedAt ??= now;
+    }
+
     public void ReplaceUnpaid(Errand replacement)
     {
         EnsureCanDeleteUnpaid(); replacement.EnsureCanDeleteUnpaid();
@@ -493,4 +501,13 @@ public sealed class Errand
 
     private static string? Clean(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+}
+
+public sealed class ErrandImage(Guid id, Guid errandId, byte[] data, string contentType, DateTimeOffset createdAt)
+{
+    public Guid Id { get; private set; } = id;
+    public Guid ErrandId { get; private set; } = errandId;
+    public byte[] Data { get; private set; } = data;
+    public string ContentType { get; private set; } = contentType;
+    public DateTimeOffset CreatedAt { get; private set; } = createdAt;
 }

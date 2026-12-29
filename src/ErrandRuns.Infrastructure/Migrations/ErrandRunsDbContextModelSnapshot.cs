@@ -19,7 +19,7 @@ namespace ErrandRuns.Infrastructure.Migrations
 #pragma warning disable 612, 618
             modelBuilder
                 .HasDefaultSchema("app")
-                .HasAnnotation("ProductVersion", "10.0.0")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
@@ -186,6 +186,9 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<DateTimeOffset?>("AdminArchivedAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<int>("Category")
                         .HasColumnType("int");
 
@@ -311,6 +314,34 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.HasIndex("Status", "OpenedAt");
 
                     b.ToTable("ErrandDisputes", "support");
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Errands.ErrandImage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<byte[]>("Data")
+                        .IsRequired()
+                        .HasColumnType("varbinary(max)");
+
+                    b.Property<Guid>("ErrandId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ErrandId", "CreatedAt");
+
+                    b.ToTable("ErrandImages", "app");
                 });
 
             modelBuilder.Entity("ErrandRuns.Domain.Payments.Payment", b =>
@@ -1343,6 +1374,12 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.Property<bool>("IsDisabled")
                         .HasColumnType("bit");
 
+                    b.Property<DateTimeOffset?>("JoinedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<bool>("JoinedAtIsEstimated")
+                        .HasColumnType("bit");
+
                     b.Property<DateTimeOffset?>("LastDisabledAt")
                         .HasColumnType("datetimeoffset");
 
@@ -1409,6 +1446,9 @@ namespace ErrandRuns.Infrastructure.Migrations
                     b.HasIndex("PhoneNumber")
                         .IsUnique()
                         .HasFilter("[PhoneNumber] IS NOT NULL");
+
+                    b.HasIndex("JoinedAt", "Id")
+                        .IsDescending(true, false);
 
                     b.ToTable("Users", "identity");
                 });
@@ -1693,6 +1733,15 @@ namespace ErrandRuns.Infrastructure.Migrations
                         .WithMany()
                         .HasForeignKey("ErrandId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("ErrandRuns.Domain.Errands.ErrandImage", b =>
+                {
+                    b.HasOne("ErrandRuns.Domain.Errands.Errand", null)
+                        .WithMany()
+                        .HasForeignKey("ErrandId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

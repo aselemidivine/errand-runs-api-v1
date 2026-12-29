@@ -43,6 +43,12 @@ The dashboard consumes the same inbox through `GET /api/bff/notifications?unread
 
 The vendor dashboard marks an item read with `POST /api/bff/notifications/{notificationId}/read`, also with no body.
 
+## Verification notifications
+
+Submitting vendor or runner verification adds a `System` confirmation to the applicant's inbox. Vendor applicants also receive an inbox notification when an admin approves or rejects the submission. The vendor can open their verification page to see the rejection reason. Runner review notifications continue to appear in the runner's inbox.
+
+The admin feed shows vendor verification submissions under `GET /api/admin/notifications?category=Vendor` and runner submissions under `GET /api/admin/notifications?category=RunnerVerification`. `resourceId` is the vendor profile ID or runner account ID. The feed exposes event titles and IDs and keeps the private inbox message and verification documents out of the response.
+
 ## Vendor account deletion
 
 `DELETE /api/v1/vendors/me/account` requires a JSON body and current-password reauthentication:
