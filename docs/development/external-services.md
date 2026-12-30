@@ -8,7 +8,7 @@ Copy `.env.example` to `.env` for local development. Docker Compose translates t
 | Approximate IP location | ipapi.co | `IpGeolocation` | optional city-level onboarding hint |
 | Payments and payouts | Paystack | `ExternalServices:Paystack` | checkout, server verification, bank list/transfers, signed webhooks |
 | User authentication | Google OpenID Connect | `GoogleAuthentication` | customer/runner registration and sign-in with a verified Google ID token |
-| Email | SendGrid | `ExternalServices:SendGrid` | admin communications and password recovery |
+| Email | Brevo | `ExternalServices:Brevo` | welcome emails, account security, password recovery and admin communications |
 | SMS/OTP | Termii | `ExternalServices:Termii` | Nigerian SMS OTP and time-sensitive notifications |
 | KYC | Smile Identity | `ExternalServices:SmileIdentity` | runner identity checks and signed callbacks |
 | Private files | Azure Blob Storage | `ExternalServices:AzureBlobStorage` | KYC, prescriptions, receipts and delivery proof |
@@ -26,9 +26,28 @@ $env:FIREBASE_SERVICE_ACCOUNT_JSON_BASE64 = [Convert]::ToBase64String(
 
 Base64 preserves the private key in a single line. Treat it as a server secret. `FIREBASE_ENABLED`, `FIREBASE_PROJECT_ID`, and `FIREBASE_SERVICE_ACCOUNT_JSON_BASE64` are bound to the API configuration. The FCM sender and mobile device registration still need to be wired up before this results in push delivery. [Firebase Admin setup](https://firebase.google.com/docs/admin/setup)
 
-### SendGrid email delivery
+### Brevo email delivery
 
-Set `SENDGRID_ENABLED=true`, `SENDGRID_API_KEY`, and `SENDGRID_FROM_EMAIL` on the API server. Give the key Mail Send permission and use a verified sender address. `SENDGRID_FROM_NAME` controls the display name. Restart the API after changing these settings. The admin communications endpoint sends to the selected accounts. With SendGrid enabled, `POST /api/v1/auth/forgot-password` sends the reset token to the account email and returns `202`. [SendGrid API keys](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys) · [Sender identity](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/sender-identity)
+Set `BREVO_ENABLED=true` and `BREVO_FROM_EMAIL` to a sender approved in your Brevo account. `BREVO_FROM_NAME` controls the display name. Choose one transport and restart the API after changing settings.
+
+- `BREVO_TRANSPORT=api` uses `BREVO_API_KEY` to send through the Brevo transactional email API. [Brevo API setup](https://developers.brevo.com/docs/send-a-transactional-email)
+- `BREVO_TRANSPORT=smtp` uses the SMTP login in `BREVO_SMTP_USERNAME` and the SMTP password from `BREVO_SMTP_KEY`. Keep `BREVO_SMTP_HOST=smtp-relay.brevo.com` and start with `BREVO_SMTP_PORT=587`. This implementation requires STARTTLS and also supports port `2525`. [Brevo SMTP credentials](https://help.brevo.com/hc/en-us/articles/7924908994450-Send-transactional-emails-using-Brevo-SMTP)
+
+The email headers use the bundled transparent logo beside the ErrandRuns wordmark. Set `BREVO_LOGO_URL` to a public HTTPS URL to use a hosted logo instead. The API serves the same logo at `/api/v1/branding/email-logo.png`. Both transports send the branded HTML and plain-text versions.
+
+The admin communications endpoint sends to the selected accounts. With Brevo enabled, `POST /api/v1/auth/forgot-password` sends the reset token to the account email and returns `202`. A dispatch uses one transport throughout.
+
+#### Account email verification
+
+Use a signed-in account's bearer token for these endpoints. The API sends codes to the address on that account.
+
+| Endpoint | Request | Success |
+| --- | --- | --- |
+| `POST /api/v1/auth/email-verification/request` | No body | `202` with `status: "sent"`, `message`, `maskedEmail`, `retryAfterSeconds`, and `expiresAt` |
+| `POST /api/v1/auth/email-verification/resend` | No body | `202` with the same fields and `status: "resent"` |
+| `POST /api/v1/auth/email-verification/verify` | `{"code":"012345"}` | `204` and the account's email is verified |
+
+Display the response's `message` as written and enable resend when `retryAfterSeconds` reaches zero. An early resend returns `429` with `code: "email_verification_cooldown"`, user-facing `detail`, `retryAfterSeconds`, and a matching `Retry-After` header. Codes expire in 10 minutes and are invalidated by a successful resend. Invalid or expired codes return `400`. An already verified account receives `204` without another email. Read `GET /api/v1/auth/me` to refresh the `emailConfirmed` field.
 All integrations are disabled by default. Set the provider's `Enabled` value to `true` only after supplying its required credentials. Startup validation rejects enabled but incomplete configurations.
 
 For Google sign-in, create a separate OAuth client in Google Cloud for every platform you ship. Configure the consent screen and request only `openid`, `email`, and `profile`. Put the resulting client IDs—not client secrets—in the backend configuration:
@@ -56,7 +75,7 @@ The shorter names in `.env.example` are translated to these ASP.NET Core names b
 
 ## Secret-handling rules
 
-- Paystack secret keys, webhook secrets, SendGrid/Termii/Google/KYC keys, storage connection strings, Firebase service accounts, OTLP authorization headers and JWT signing keys are server-only.
+- Paystack secret keys, webhook secrets, Brevo API and SMTP keys, Termii/Google/KYC keys, storage connection strings, Firebase service accounts, OTLP authorization headers and JWT signing keys are server-only.
 - A Paystack public key may be shared with an approved client, but it must still be environment-specific.
 - Restrict Google credentials to the required APIs, server identity/IP and separate development/staging/production projects.
 - Never log configuration objects, provider request authorization headers, OTPs, webhook signatures or service-account JSON.

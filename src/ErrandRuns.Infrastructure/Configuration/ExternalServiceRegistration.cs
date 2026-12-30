@@ -32,10 +32,8 @@ public static class ExternalServiceRegistration
                 && (string.IsNullOrWhiteSpace(x.CallbackUrl)
                     || Uri.TryCreate(x.CallbackUrl, UriKind.Absolute, out _))),
             "A Paystack secret key, valid base URL, and optional valid callback URL are required when enabled.");
-        Bind<SendGridOptions>(services, configuration, SendGridOptions.SectionName,
-            x => !x.Enabled || (HasValue(x.ApiKey) && HasValue(x.FromEmail)
-                && Uri.TryCreate(x.BaseUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps),
-            "SendGrid API key, sender email, and HTTPS base URL are required when enabled.");
+        Bind<BrevoOptions>(services, configuration, BrevoOptions.SectionName, IsValidBrevo,
+            "Brevo requires a sender address, a public HTTPS logo URL if supplied, and credentials for the selected api or smtp transport. SMTP requires STARTTLS on port 587 or 2525.");
         Bind<TermiiOptions>(services, configuration, TermiiOptions.SectionName,
             x => !x.Enabled || HasValue(x.ApiKey), "Termii API key is required when enabled.");
         Bind<SmileIdentityOptions>(services, configuration, SmileIdentityOptions.SectionName,
@@ -76,8 +74,9 @@ public static class ExternalServiceRegistration
         });
         services.AddScoped<IIpGeolocationProvider>(provider => provider.GetRequiredService<IpApiCoGeolocationClient>());
         AddClient<PaystackOptions>(services, "Paystack", x => x.BaseUrl);
-        AddClient<SendGridOptions>(services, "SendGrid", x => x.BaseUrl);
-        services.AddScoped<IAdminEmailSender, SendGridAdminEmailSender>();
+        services.AddHttpClient("Brevo", client => client.BaseAddress = new Uri("https://api.brevo.com/"))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+        services.AddScoped<IAdminEmailSender, BrevoEmailSender>();
         AddClient<TermiiOptions>(services, "Termii", x => x.BaseUrl);
         AddClient<SmileIdentityOptions>(services, "SmileIdentity", x => x.BaseUrl);
         return services;
@@ -100,4 +99,22 @@ public static class ExternalServiceRegistration
 
     private static bool HasValue(string value) =>
         !string.IsNullOrWhiteSpace(value) && !value.StartsWith("replace-", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidBrevo(BrevoOptions options)
+    {
+        if (!options.Enabled) return true;
+        if (!System.Net.Mail.MailAddress.TryCreate(options.FromEmail, out var sender)
+            || sender.Address != options.FromEmail) return false;
+        if (!string.IsNullOrWhiteSpace(options.LogoUrl)
+            && (!Uri.TryCreate(options.LogoUrl, UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps
+                || url.IsLoopback || url.UserInfo.Length != 0)) return false;
+
+        return options.Transport.Trim().ToLowerInvariant() switch
+        {
+            "api" => HasValue(options.ApiKey),
+            "smtp" => HasValue(options.SmtpHost) && options.SmtpPort is 587 or 2525
+                && HasValue(options.SmtpUsername) && HasValue(options.SmtpKey),
+            _ => false
+        };
+    }
 }

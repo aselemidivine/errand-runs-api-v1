@@ -142,7 +142,7 @@ public sealed record DeleteAccountRequest(string CurrentPassword);
 public sealed record UpdateAccount(string DisplayName, string? PhoneNumber, string? Bio);
 public sealed record ForgotPassword(string Email);
 public sealed record ResetPassword(string Email, string Token, string NewPassword);
-public sealed record PasswordResetTicket(string Token, [property: JsonIgnore] string Email);
+public sealed record PasswordResetTicket(string Token, [property: JsonIgnore] string Email, [property: JsonIgnore] string? DisplayName);
 public sealed record PhoneVerificationChallengeDetails(
     Guid ChallengeId,
     string MaskedPhoneNumber,
@@ -169,6 +169,7 @@ public sealed record ProfilePictureUpload(byte[] Data, string ContentType);
 public sealed record ProfilePictureContent(byte[] Data, string ContentType, DateTimeOffset UpdatedAt);
 public sealed record AuthenticationResult(AccountDetails? Account, IReadOnlyDictionary<string, string[]> Errors)
 {
+    public bool AccountCreated { get; init; }
     public bool Succeeded => Account is not null && Errors.Count == 0;
     public static AuthenticationResult Success(AccountDetails account) => new(account, new Dictionary<string, string[]>());
     public static AuthenticationResult Failure(params string[] errors) => new(null, new Dictionary<string, string[]> { ["auth"] = errors });

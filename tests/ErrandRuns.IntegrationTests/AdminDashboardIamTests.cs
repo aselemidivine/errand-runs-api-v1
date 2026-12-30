@@ -12,6 +12,7 @@ using ErrandRuns.Domain.Runners;
 using ErrandRuns.Domain.Security;
 using ErrandRuns.Domain.Vendors;
 using ErrandRuns.Infrastructure;
+using ErrandRuns.Infrastructure.Configuration;
 using ErrandRuns.Infrastructure.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.DataProtection;
@@ -21,6 +22,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace ErrandRuns.IntegrationTests;
 
@@ -328,14 +330,15 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
                 {
-                    ["ExternalServices:SendGrid:Enabled"] = "true",
-                    ["ExternalServices:SendGrid:ApiKey"] = "integration-test-key",
-                    ["ExternalServices:SendGrid:FromEmail"] = "support@example.com"
+                    ["ExternalServices:Brevo:Enabled"] = "true",
+                    ["ExternalServices:Brevo:ApiKey"] = "integration-test-key",
+                    ["ExternalServices:Brevo:FromEmail"] = "support@example.com",
+                    ["ExternalServices:Brevo:LogoUrl"] = "https://api.example.com/api/v1/branding/email-logo.png"
                 }));
             builder.ConfigureServices(services =>
             {
                 services.AddDataProtection().UseEphemeralDataProtectionProvider();
-                services.AddHttpClient("SendGrid").ConfigurePrimaryHttpMessageHandler(() => mail);
+                services.AddHttpClient("Brevo").ConfigurePrimaryHttpMessageHandler(() => mail);
             });
         });
         using var admin = configuredApp.CreateClient();
@@ -343,6 +346,24 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         var (adminId, adminEmail, _) = await Register(admin, "customers", ct);
         var (firstId, firstEmail, firstToken) = await Register(recipient, "customers", ct);
         var (secondId, secondEmail, _) = await Register(recipient, "vendors", ct);
+        Assert.Equal(3, mail.Requests.Count);
+        using (var welcome = JsonDocument.Parse(mail.Requests[2]))
+        {
+            var message = welcome.RootElement;
+            Assert.Equal("Welcome to ErrandRuns for vendors", message.GetProperty("subject").GetString());
+            Assert.Equal(secondEmail, message.GetProperty("messageVersions")[0].GetProperty("to")[0].GetProperty("email").GetString());
+            var html = message.GetProperty("htmlContent").GetString();
+            Assert.Contains("Set up your store", html);
+            Assert.Contains("align=\"center\"", html);
+            Assert.Contains("font-family:&quot;Nunito Variable&quot;,Nunito,sans-serif", html);
+            Assert.Contains("https://api.example.com/api/v1/branding/email-logo.png", html);
+            Assert.Contains("width=\"44\"", html);
+            Assert.False(message.TryGetProperty("attachment", out _));
+        }
+        using var logo = await recipient.GetAsync("/api/v1/branding/email-logo.png", ct);
+        Assert.Equal("image/png", logo.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(new byte[] { 137, 80, 78, 71 }, (await logo.Content.ReadAsByteArrayAsync(ct))[..4]);
+        mail.Requests.Clear();
         using (var scope = configuredApp.Services.CreateScope())
         {
             await AdminPermissions.SeedRoles(scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>());
@@ -359,7 +380,7 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         recipient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", firstToken);
         const string emails = "/api/v1/admin/communications/emails";
         const string announcements = "/api/v1/admin/communications/announcements";
-        var email = new { dispatchId = Guid.NewGuid(), recipientUserIds = new[] { firstId, secondId, firstId }, subject = "Service update", body = "Email content" };
+        var email = new { dispatchId = Guid.NewGuid(), recipientUserIds = new[] { firstId, secondId, firstId }, subject = "Service update", body = "Email content <test>\nSee you soon." };
         using var forbidden = await recipient.PostAsJsonAsync(emails, email, ct);
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
         using var unknown = await admin.PostAsJsonAsync(emails, email with { recipientUserIds = [Guid.NewGuid()] }, ct);
@@ -369,9 +390,11 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         using var repeatedEmail = await admin.PostAsJsonAsync(emails, email, ct);
         Assert.Equal(HttpStatusCode.Conflict, repeatedEmail.StatusCode);
         using var payload = JsonDocument.Parse(Assert.Single(mail.Requests));
-        var envelopes = payload.RootElement.GetProperty("personalizations").EnumerateArray();
+        var envelopes = payload.RootElement.GetProperty("messageVersions").EnumerateArray();
         Assert.Equal(new[] { firstEmail, secondEmail }.Order(), envelopes.Select(x =>
             Assert.Single(x.GetProperty("to").EnumerateArray()).GetProperty("email").GetString()!).Order());
+        Assert.Contains(email.body, payload.RootElement.GetProperty("textContent").GetString());
+        Assert.Contains("Email content &lt;test&gt;<br>See you soon.", payload.RootElement.GetProperty("htmlContent").GetString());
 
         var announcement = new { dispatchId = Guid.NewGuid(), recipientUserIds = new[] { firstId }, title = "Service announcement", body = "In-app content" };
         using var published = await admin.PostAsJsonAsync(announcements, announcement, ct);
@@ -385,7 +408,7 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         var historyItem = Assert.Single(history.RootElement.GetProperty("items").EnumerateArray());
         Assert.Equal(email.dispatchId, historyItem.GetProperty("dispatchId").GetGuid());
         Assert.Equal("Service update", historyItem.GetProperty("title").GetString());
-        Assert.Equal("Email content", historyItem.GetProperty("body").GetString());
+        Assert.Equal(email.body, historyItem.GetProperty("body").GetString());
         using var detail = await ReadList(admin, $"/api/v1/admin/communications/{announcement.dispatchId:D}", ct);
         Assert.Equal("Published", detail.RootElement.GetProperty("status").GetString());
         Assert.Equal("Service announcement", detail.RootElement.GetProperty("title").GetString());
@@ -410,7 +433,122 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
         Assert.Equal(2, mail.Requests.Count);
         using var resetMail = JsonDocument.Parse(mail.Requests[1]);
         Assert.Equal("Reset your ErrandRuns password", resetMail.RootElement.GetProperty("subject").GetString());
-        Assert.Equal(firstEmail, resetMail.RootElement.GetProperty("personalizations")[0].GetProperty("to")[0].GetProperty("email").GetString());
+        Assert.Equal(firstEmail, resetMail.RootElement.GetProperty("messageVersions")[0].GetProperty("to")[0].GetProperty("email").GetString());
+        Assert.Contains("Your reset token", resetMail.RootElement.GetProperty("htmlContent").GetString());
+        var resetToken = resetMail.RootElement.GetProperty("textContent").GetString()!.Split("\n\n")[2];
+        using var changed = await recoveryClient.PostAsJsonAsync("/api/v1/auth/reset-password",
+            new { email = firstEmail, token = resetToken, newPassword = "NewValidPass123" }, ct);
+        Assert.Equal(HttpStatusCode.NoContent, changed.StatusCode);
+        Assert.Equal(3, mail.Requests.Count);
+        using var securityNotice = JsonDocument.Parse(mail.Requests[2]);
+        Assert.Equal("Your ErrandRuns password has changed", securityNotice.RootElement.GetProperty("subject").GetString());
+    }
+
+    [Fact]
+    public async Task Email_verification_resends_after_one_minute_and_only_accepts_the_new_code()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var mail = new CaptureMail();
+        var clock = new VerificationClock();
+        using var configuredApp = app.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["ExternalServices:Brevo:Enabled"] = "true",
+                    ["ExternalServices:Brevo:ApiKey"] = "integration-test-key",
+                    ["ExternalServices:Brevo:FromEmail"] = "support@example.com"
+                }));
+            builder.ConfigureServices(services =>
+            {
+                services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                services.AddHttpClient("Brevo").ConfigurePrimaryHttpMessageHandler(() => mail);
+                services.Replace(ServiceDescriptor.Singleton<IClock>(clock));
+            });
+        });
+        using var client = configuredApp.CreateClient();
+        var (_, accountEmail, token) = await Register(client, "customers", ct);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", token);
+        mail.Requests.Clear();
+
+        const string root = "/api/v1/auth/email-verification";
+        using var requested = await client.PostAsync($"{root}/request", null, ct);
+        Assert.Equal(HttpStatusCode.Accepted, requested.StatusCode);
+        var firstCode = CodeFromEmail(Assert.Single(mail.Requests));
+        using var requestedBody = JsonDocument.Parse(await requested.Content.ReadAsStringAsync(ct));
+        Assert.Equal("sent", requestedBody.RootElement.GetProperty("status").GetString());
+        Assert.False(requestedBody.RootElement.TryGetProperty("code", out _));
+        clock.UtcNow = clock.UtcNow.AddSeconds(59);
+        using var early = await client.PostAsync($"{root}/resend", null, ct);
+        Assert.Equal(HttpStatusCode.TooManyRequests, early.StatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(1), early.Headers.RetryAfter?.Delta);
+        using var earlyBody = JsonDocument.Parse(await early.Content.ReadAsStringAsync(ct));
+        Assert.Equal("email_verification_cooldown", earlyBody.RootElement.GetProperty("code").GetString());
+        Assert.Contains("wait 1 second", earlyBody.RootElement.GetProperty("detail").GetString());
+        Assert.Single(mail.Requests);
+
+        clock.UtcNow = clock.UtcNow.AddSeconds(1);
+        using var resent = await client.PostAsync($"{root}/resend", null, ct);
+        Assert.Equal(HttpStatusCode.Accepted, resent.StatusCode);
+        using var response = JsonDocument.Parse(await resent.Content.ReadAsStringAsync(ct));
+        Assert.Equal("resent", response.RootElement.GetProperty("status").GetString());
+        Assert.Contains("new six-digit verification code", response.RootElement.GetProperty("message").GetString());
+        Assert.EndsWith("***@example.com", response.RootElement.GetProperty("maskedEmail").GetString());
+        Assert.Equal(60, response.RootElement.GetProperty("retryAfterSeconds").GetInt32());
+        Assert.Equal(clock.UtcNow.AddMinutes(10), response.RootElement.GetProperty("expiresAt").GetDateTimeOffset());
+        Assert.Equal(2, mail.Requests.Count);
+        var newCode = CodeFromEmail(mail.Requests[1]);
+        Assert.NotEqual(firstCode, newCode);
+        using var old = await client.PostAsJsonAsync($"{root}/verify", new { code = firstCode }, ct);
+        Assert.Equal(HttpStatusCode.BadRequest, old.StatusCode);
+        using var verified = await client.PostAsJsonAsync($"{root}/verify", new { code = newCode }, ct);
+        Assert.Equal(HttpStatusCode.NoContent, verified.StatusCode);
+        using var repeated = await client.PostAsync($"{root}/request", null, ct);
+        Assert.Equal(HttpStatusCode.NoContent, repeated.StatusCode);
+        Assert.Equal(2, mail.Requests.Count);
+        using var account = await ReadList(client, "/api/v1/auth/me", ct);
+        Assert.True(account.RootElement.GetProperty("emailConfirmed").GetBoolean());
+
+        string CodeFromEmail(string payload)
+        {
+            using var document = JsonDocument.Parse(payload);
+            var message = document.RootElement;
+            Assert.Equal(accountEmail, message.GetProperty("messageVersions")[0].GetProperty("to")[0].GetProperty("email").GetString());
+            var asset = Assert.Single(message.GetProperty("attachment").EnumerateArray());
+            var fileName = asset.GetProperty("name").GetString();
+            Assert.Equal("errandruns-email-brand-mark.png", fileName);
+            Assert.Contains($"src=\"cid:{fileName}\"", message.GetProperty("htmlContent").GetString());
+            var png = Convert.FromBase64String(asset.GetProperty("content").GetString()!);
+            Assert.Equal(new byte[] { 137, 80, 78, 71 }, png[..4]);
+            var text = message.GetProperty("textContent").GetString()!;
+            return text.Split("\n\n")[2];
+        }
+    }
+
+    private sealed class VerificationClock : IClock
+    {
+        public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
+    }
+
+    [Fact]
+    public async Task Brevo_smtp_message_keeps_recipients_private_and_includes_text_and_html()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var message = BrevoEmailSender.CreateSmtpMessage(["one@example.com", "two@example.com"],
+            ErrandEmailTemplates.OneTimeCode("123456", 5),
+            new BrevoOptions { FromEmail = "support@example.com" });
+        Assert.Empty(message.To);
+        Assert.Equal(2, message.Bcc.Count);
+        Assert.Equal("text/plain", message.AlternateViews[0].ContentType.MediaType);
+        Assert.Equal("text/html", message.AlternateViews[1].ContentType.MediaType);
+        using var text = new StreamReader(message.AlternateViews[0].ContentStream);
+        using var html = new StreamReader(message.AlternateViews[1].ContentStream);
+        Assert.Contains("123456", await text.ReadToEndAsync(ct));
+        var markup = await html.ReadToEndAsync(ct);
+        var logo = Assert.Single(message.AlternateViews[1].LinkedResources);
+        Assert.Equal("image/png", logo.ContentType.MediaType);
+        Assert.Contains($"src=\"cid:{logo.ContentId}\"", markup);
+        Assert.Contains("123456", markup);
     }
 
     [Fact]
@@ -607,10 +745,10 @@ public sealed class AdminDashboardIamTests : IClassFixture<WebApplicationFactory
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            Assert.Equal("https://api.sendgrid.com/v3/mail/send", request.RequestUri?.AbsoluteUri);
-            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            Assert.Equal("https://api.brevo.com/v3/smtp/email", request.RequestUri?.AbsoluteUri);
+            Assert.Equal("integration-test-key", Assert.Single(request.Headers.GetValues("api-key")));
             Requests.Add(await request.Content!.ReadAsStringAsync(ct));
-            return new HttpResponseMessage(HttpStatusCode.Accepted);
+            return new HttpResponseMessage(HttpStatusCode.Created);
         }
     }
 

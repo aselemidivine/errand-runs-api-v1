@@ -98,7 +98,7 @@ public sealed class IdentityAuthenticationService(
             db.Runners.Add(new RunnerProfile(user.Id));
             await db.SaveChangesAsync(ct);
         }
-        return AuthenticationResult.Success(await ToAccount(user, ct));
+        return AuthenticationResult.Success(await ToAccount(user, ct)) with { AccountCreated = true };
     }
 
     public async Task<AuthenticationResult> ChangePassword(Guid userId, ChangePassword request, CancellationToken ct)
@@ -286,7 +286,7 @@ public sealed class IdentityAuthenticationService(
         if (string.IsNullOrWhiteSpace(request.Email)) return null;
         var user = await users.FindByEmailAsync(request.Email.Trim());
         if (user?.Email is not { Length: > 0 } email) return null;
-        return new PasswordResetTicket(await users.GeneratePasswordResetTokenAsync(user), email);
+        return new PasswordResetTicket(await users.GeneratePasswordResetTokenAsync(user), email, user.DisplayName);
     }
 
     public async Task<AuthenticationResult> ResetPassword(ResetPassword request, CancellationToken ct)
