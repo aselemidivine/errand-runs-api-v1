@@ -33,14 +33,19 @@ public sealed class PaystackOptions
     public string CallbackUrl { get; init; } = string.Empty;
 }
 
-public sealed class SendGridOptions
+public sealed class BrevoOptions
 {
-    public const string SectionName = "ExternalServices:SendGrid";
+    public const string SectionName = "ExternalServices:Brevo";
     public bool Enabled { get; init; }
+    public string Transport { get; init; } = "api";
     public string ApiKey { get; init; } = string.Empty;
     public string FromEmail { get; init; } = string.Empty;
     public string FromName { get; init; } = "ErrandRuns";
-    public string BaseUrl { get; init; } = "https://api.sendgrid.com";
+    public string LogoUrl { get; init; } = string.Empty;
+    public string SmtpHost { get; init; } = "smtp-relay.brevo.com";
+    public int SmtpPort { get; init; } = 587;
+    public string SmtpUsername { get; init; } = string.Empty;
+    public string SmtpKey { get; init; } = string.Empty;
 }
 
 public sealed class TermiiOptions

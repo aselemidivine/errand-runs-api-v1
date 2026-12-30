@@ -64,7 +64,7 @@ internal static class AdminCommunicationEndpoints
             await CommitDispatch(() => db.SaveChangesAsync(ct));
             try
             {
-                await sender.Send(addresses, subject, body, ct);
+                await sender.Send(addresses, ErrandEmailTemplates.ServiceAnnouncement(subject, body), ct);
             }
             catch (Exception error) when (error is ExternalServiceException or OperationCanceledException)
             {
@@ -80,7 +80,7 @@ internal static class AdminCommunicationEndpoints
                 dispatchId.ToString("D"), summary, http);
             await db.SaveChangesAsync(CancellationToken.None);
             return Results.Accepted(value: new AdminDispatchResult(dispatchId, addresses.Length, "Accepted"));
-        }).WithSummary("Send a plain-text email to selected ErrandRuns users")
+        }).WithSummary("Send a branded email to selected ErrandRuns users")
             .Produces<AdminDispatchResult>(StatusCodes.Status202Accepted);
 
         communications.MapPost("/announcements", async (AdminAnnouncementRequest request, ICurrentUser actor,

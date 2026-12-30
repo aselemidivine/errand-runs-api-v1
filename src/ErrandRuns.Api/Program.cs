@@ -29,6 +29,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
 
@@ -36,6 +37,7 @@ using Serilog;
 
 // Create the application builder and configure Serilog for structured logging.
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddScoped<AccountEmailNotifications>();
 if (!builder.Environment.IsEnvironment("Testing"))
     builder.Configuration.LoadLocalDotEnv(builder.Environment.ContentRootPath);
 
@@ -321,6 +323,17 @@ builder.Services.AddRateLimiter(
                 limiter.QueueLimit = 0;
             });
 
+        foreach (var name in new[] { "email-verification-send", "email-verification-verify" })
+            options.AddPolicy(name, context => RateLimitPartition.GetFixedWindowLimiter(
+                context.User.FindFirstValue(JwtRegisteredClaimNames.Sub)
+                ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 10,
+                    Window = TimeSpan.FromMinutes(10),
+                    QueueLimit = 0
+                }));
+
         // Dashboard page and thumbnail requests each validate the caller's session.
         // Keep those authenticated reads out of the shared sign-in and mutation budget.
         options.AddPolicy("account-read", context =>
@@ -576,11 +589,19 @@ app.MapPost("/api/v1/payments/webhooks/paystack", async (
     .WithSummary("Receive signed Paystack transfer status webhooks")
     .AllowAnonymous();
 
+app.MapGet("/api/v1/branding/email-logo.png", (HttpContext context) =>
+{
+    context.Response.Headers.CacheControl = "public, max-age=86400";
+    return Results.File(EmailBrandAssets.OpenLogo(), "image/png");
+}).AllowAnonymous().WithSummary("Get the ErrandRuns email logo");
+
 // Authentication and authorization endpoints.
 var auth = app
     .MapGroup("/api/v1/auth")
     .WithTags("Authentication and authorization")
     .RequireRateLimiting("sensitive");
+
+EmailVerificationEndpoints.Map(auth);
 
 // Register a new customer account.
 auth.MapPost(
@@ -590,19 +611,18 @@ auth.MapPost(
             IAuthenticationService accounts,
             JwtTokenIssuer tokens,
             INotificationPublisher notifications,
+            AccountEmailNotifications email,
             HttpContext httpContext,CancellationToken ct) =>
         {
             var result =
                 await accounts.RegisterCustomer(request, ct);
-            if (result.Succeeded)
-                await notifications.Publish(result.Account!.Id, NotificationType.System,
-                    "Welcome to ErrandRuns", "Your customer account is ready. Create your first errand when you are ready.",
-                    null, ct);
-            return result.Succeeded
-                ? Results.Created(
-                    "/api/v1/auth/me",
-                    await tokens.Issue(result.Account!,httpContext))
-                : Results.ValidationProblem(result.Errors);
+            if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
+            var account = result.Account!;
+            await notifications.Publish(account.Id, NotificationType.System,
+                "Welcome to ErrandRuns", "Your customer account is ready. Create your first errand when you are ready.",
+                null, ct);
+            await email.Send(account.Email, ErrandEmailTemplates.Welcome(account), ct);
+            return Results.Created("/api/v1/auth/me", await tokens.Issue(account, httpContext));
         })
     .WithSummary("Register a customer account")
     .WithDescription(
@@ -621,19 +641,18 @@ auth.MapPost(
             IAuthenticationService accounts,
             JwtTokenIssuer tokens,
             INotificationPublisher notifications,
+            AccountEmailNotifications email,
             HttpContext httpContext,CancellationToken ct) =>
         {
             var result =
                 await accounts.RegisterRunner(request, ct);
-            if (result.Succeeded)
-                await notifications.Publish(result.Account!.Id, NotificationType.System,
-                    "Welcome to ErrandRuns", "Submit your runner profile for verification before accepting errands.",
-                    null, ct);
-            return result.Succeeded
-                ? Results.Created(
-                    "/api/v1/auth/me",
-                    await tokens.Issue(result.Account!,httpContext))
-                : Results.ValidationProblem(result.Errors);
+            if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
+            var account = result.Account!;
+            await notifications.Publish(account.Id, NotificationType.System,
+                "Welcome to ErrandRuns", "Submit your runner profile for verification before accepting errands.",
+                null, ct);
+            await email.Send(account.Email, ErrandEmailTemplates.Welcome(account), ct);
+            return Results.Created("/api/v1/auth/me", await tokens.Issue(account, httpContext));
         })
     .WithSummary("Register a runner account")
     .WithDescription(
@@ -645,10 +664,13 @@ auth.MapPost(
     .AllowAnonymous();
 
 auth.MapPost("/vendors/register",async(RegisterAccount request,IAuthenticationService accounts,
-    JwtTokenIssuer tokens,HttpContext context,CancellationToken ct)=>
+    JwtTokenIssuer tokens, AccountEmailNotifications email, HttpContext context,CancellationToken ct)=>
 {
     var result=await accounts.RegisterVendor(request,ct);
-    return result.Succeeded?Results.Created("/api/v1/vendors/me",await tokens.Issue(result.Account!,context)):Results.ValidationProblem(result.Errors);
+    if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
+    var account = result.Account!;
+    await email.Send(account.Email, ErrandEmailTemplates.Welcome(account), ct);
+    return Results.Created("/api/v1/vendors/me", await tokens.Issue(account, context));
 }).WithSummary("Register a grocery or restaurant vendor account")
   .Produces<AuthenticationResponse>(StatusCodes.Status201Created).ProducesValidationProblem().AllowAnonymous();
 
@@ -744,7 +766,7 @@ auth.MapPost(
         "/google",
         async (GoogleSignIn request, IGoogleIdentityVerifier google,
             IAuthenticationService accounts, JwtTokenIssuer tokens,
-            INotificationPublisher notifications,HttpContext httpContext, CancellationToken ct) =>
+            INotificationPublisher notifications, AccountEmailNotifications email, HttpContext httpContext, CancellationToken ct) =>
         {
             var identity = await google.Verify(request.IdToken, ct);
             if (identity is null)
@@ -752,9 +774,12 @@ auth.MapPost(
                     title: "Invalid Google identity token");
             var result = await accounts.AuthenticateGoogle(identity, request.Role, ct);
             if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
-            await notifications.Publish(result.Account!.Id, NotificationType.System,
+            var account = result.Account!;
+            await notifications.Publish(account.Id, NotificationType.System,
                 "New sign-in", $"You just logged into your ErrandRuns account from {LoginDeviceName(httpContext)} with Google.", null, ct);
-            return Results.Ok(await tokens.Issue(result.Account,httpContext));
+            if (result.AccountCreated)
+                await email.Send(account.Email, ErrandEmailTemplates.Welcome(account), ct);
+            return Results.Ok(await tokens.Issue(account, httpContext));
         })
     .WithSummary("Register or sign in with Google")
     .WithDescription("Validates a Google OpenID Connect ID token, links or creates the requested Customer/Runner account, and returns an ErrandRuns JWT.")
@@ -936,6 +961,7 @@ auth.MapPost(
             ChangePassword request,
             ICurrentUser current,
             IAuthenticationService accounts,
+            AccountEmailNotifications email,
             HttpContext context,
             ErrandRunsDbContext db,
             IClock clock,
@@ -950,7 +976,10 @@ auth.MapPost(
             if(!result.Succeeded)return Results.ValidationProblem(result.Errors);
             Guid.TryParse(context.User.FindFirstValue("sid"),out var currentSession);
             var sessions=await db.AccountSessions.Where(x=>x.UserId==current.UserId&&x.Id!=currentSession&&x.RevokedAt==null).ToListAsync(ct);
-            foreach(var session in sessions)session.Revoke(clock.UtcNow);await db.SaveChangesAsync(ct);return Results.NoContent();
+            foreach(var session in sessions)session.Revoke(clock.UtcNow);
+            await db.SaveChangesAsync(ct);
+            await email.Send(result.Account!.Email, ErrandEmailTemplates.PasswordChanged(result.Account.DisplayName), ct);
+            return Results.NoContent();
         })
     .WithSummary("Change the signed-in account password")
     .WithDescription(
@@ -960,30 +989,25 @@ auth.MapPost(
     .ProducesProblem(StatusCodes.Status401Unauthorized)
     .RequireAuthorization();
 
+VendorPasswordRecoveryEndpoints.Map(auth);
+
 // Start password recovery using the configured email provider.
 auth.MapPost(
         "/forgot-password",
         async (
             ForgotPassword request,
             IAuthenticationService accounts,
-            IAdminEmailSender email,
+            AccountEmailNotifications email,
+            IOptions<DataProtectionTokenProviderOptions> tokenOptions,
             IHostEnvironment environment,
-            ILogger<Program> logger,
             CancellationToken ct) =>
         {
             var ticket = await accounts.CreatePasswordReset(request, ct);
             if (ticket is null) return Results.Accepted();
             if (!email.IsEnabled) return environment.IsDevelopment() ? Results.Ok(ticket) : Results.Accepted();
 
-            try
-            {
-                await email.Send([ticket.Email], "Reset your ErrandRuns password",
-                    $"Enter this reset token in ErrandRuns to choose a new password:\n\n{ticket.Token}\n\nIf you did not request a reset, you can ignore this email.", ct);
-            }
-            catch (ExternalServiceException error)
-            {
-                logger.LogWarning("Password reset email provider returned status {StatusCode}.", error.StatusCode);
-            }
+            var validityMinutes = (int)tokenOptions.Value.TokenLifespan.TotalMinutes;
+            await email.Send(ticket.Email, ErrandEmailTemplates.PasswordReset(ticket.Token, validityMinutes, ticket.DisplayName), ct);
             return Results.Accepted();
         })
     .WithSummary("Request a password reset")
@@ -1001,12 +1025,13 @@ auth.MapPost(
         async (
             ResetPassword request,
             IAuthenticationService accounts,
+            AccountEmailNotifications email,
             CancellationToken ct) =>
         {
             var result = await accounts.ResetPassword(request, ct);
-            return result.Succeeded
-                ? Results.NoContent()
-                : Results.ValidationProblem(result.Errors);
+            if (!result.Succeeded) return Results.ValidationProblem(result.Errors);
+            await email.Send(result.Account!.Email, ErrandEmailTemplates.PasswordChanged(result.Account.DisplayName), ct);
+            return Results.NoContent();
         })
     .WithSummary("Reset a forgotten password")
     .Produces(StatusCodes.Status204NoContent)
